@@ -6,6 +6,7 @@ Run MedGemma locally on Apple Silicon. Includes Python, CLI and HTTP interfaces.
 
 [![PyPI](https://img.shields.io/pypi/v/med-vlm-mlx)](https://pypi.org/project/med-vlm-mlx/)
 [![Python](https://img.shields.io/pypi/pyversions/med-vlm-mlx)](https://pypi.org/project/med-vlm-mlx/)
+[![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/med-vlm-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
 [![License](https://img.shields.io/badge/License-MIT-yellow)](https://github.com/MedMLX/med-vlm-mlx/blob/v0.4.0/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-MedGemma-yellow)](https://huggingface.co/mlx-community/medgemma-1.5-4b-it-4bit)
