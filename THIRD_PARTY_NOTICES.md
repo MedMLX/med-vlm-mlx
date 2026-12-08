@@ -246,8 +246,8 @@ Copyright 2018- The Hugging Face team. All rights reserved.
 
 ```
 
-## Smoke-test image
+## README image
 
-The chest radiograph downloaded by `scripts/checkpoint_smoke.py` is by Mikael Häggström,
+The chest radiograph shown in the README is by Mikael Häggström,
 [Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Normal_posteroanterior_(PA)_chest_radiograph_(X-ray).jpg),
 [CC0](https://creativecommons.org/publicdomain/zero/1.0/).
