@@ -44,10 +44,11 @@ def image_attention_metadata(
         raise ValueError("Gemma input_ids must be a nonempty [batch, sequence] array")
     if padding_mask is None:
         padding_mask = mx.ones(input_ids.shape, dtype=mx.bool_)
-    if padding_mask.shape != input_ids.shape:
-        raise ValueError("Gemma padding mask must match input_ids")
-    if not bool(mx.all((padding_mask == 0) | (padding_mask == 1)).item()):
-        raise ValueError("Gemma padding mask must contain only zero and one")
+    else:
+        if padding_mask.shape != input_ids.shape:
+            raise ValueError("Gemma padding mask must match input_ids")
+        if not bool(mx.all((padding_mask == 0) | (padding_mask == 1)).item()):
+            raise ValueError("Gemma padding mask must contain only zero and one")
     is_image = input_ids == image_token_id
     previous = mx.pad(is_image[:, :-1], [(0, 0), (1, 0)])
     blocks = mx.cumsum((is_image & ~previous).astype(mx.int32), axis=1)
@@ -138,8 +139,8 @@ def cached_attention_mask(
         Boolean array of shape ``(batch, 1, query_length, key_length)``.
 
     The caller must supply consistent nonnegative positions and lengths, a positive
-    window when used, and a key range that exists in the cache. These are not
-    validated here; negative key indices follow MLX indexing semantics.
+    window when used, and a key range that exists in the cache. Negative key
+    indices before position 0 are masked out.
 
     Raises:
         ValueError: If dense or compact metadata has an incompatible shape/dtype.
@@ -171,19 +172,28 @@ def cached_attention_mask(
     end = query_offset + query_length
     queries = mx.arange(query_offset, end)
     keys = mx.arange(end - key_length, end)
-    prompt_queries = mx.minimum(queries, prompt_length - 1)
-    prompt_keys = mx.minimum(keys, prompt_length - 1)
+    nonneg_keys = keys >= 0
+    prompt_queries = mx.clip(queries, 0, prompt_length - 1)
+    prompt_keys = mx.clip(keys, 0, prompt_length - 1)
     causal = queries[:, None] >= keys[None, :]
-    in_prompt = (queries[:, None] < prompt_length) & (keys[None, :] < prompt_length)
+    in_prompt = (
+        (queries[:, None] < prompt_length)
+        & (keys[None, :] < prompt_length)
+        & nonneg_keys[None, :]
+    )
     if image_blocks is None:
         original = prompt_mask[:, :, prompt_queries[:, None], prompt_keys[None, :]]
-        key_valid = (keys >= prompt_length) | prompt_mask[:, :, -1:, prompt_keys]
-        mask = mx.where(in_prompt, original, causal & key_valid)
+        key_valid = nonneg_keys & (
+            (keys >= prompt_length) | prompt_mask[:, :, -1:, prompt_keys]
+        )
+        mask = mx.where(in_prompt, original & nonneg_keys, causal & key_valid)
     else:
         query_blocks = image_blocks[:, prompt_queries, None]
         key_blocks = image_blocks[:, None, prompt_keys]
         same_image = (query_blocks > 0) & (query_blocks == key_blocks) & in_prompt
-        key_valid = (keys >= prompt_length) | prompt_mask[:, prompt_keys]
+        key_valid = nonneg_keys & (
+            (keys >= prompt_length) | prompt_mask[:, prompt_keys]
+        )
         mask = ((causal | same_image) & key_valid[:, None, :])[:, None]
     if window_size is not None:
         mask &= keys[None, :] > queries[:, None] - window_size

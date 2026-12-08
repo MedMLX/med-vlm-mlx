@@ -3,8 +3,9 @@
 """Samplers and logits processors shared by generation paths."""
 
 import math
+from collections.abc import Sequence
 from functools import partial
-from typing import Callable, Dict, List, Optional, cast
+from typing import Callable, Dict, Optional, cast
 
 import mlx.core as mx
 
@@ -18,6 +19,34 @@ def clamp_temperature(temperature: float) -> float:
     return temperature
 
 
+def _build_sampling_filters(
+    *,
+    temp: float,
+    top_p: float = 0.0,
+    min_p: float = 0.0,
+    min_tokens_to_keep: int = 1,
+    top_k: int = 0,
+    top_n_sigma: float = 0.0,
+    p_less: bool = False,
+    typical_p: float = 1.0,
+) -> list[Callable[[mx.array], mx.array]]:
+    """Build ordered logit/logprob filters shared by samplers."""
+    sampling_methods: list[Callable[[mx.array], mx.array]] = []
+    if top_n_sigma > 0.0:
+        sampling_methods.append(lambda x: apply_top_n_sigma(x, top_n_sigma))
+    if p_less:
+        sampling_methods.append(lambda x: apply_p_less(x, temp))
+    if typical_p > 0.0 and typical_p < 1.0:
+        sampling_methods.append(lambda x: apply_typical_p(x, typical_p))
+    if top_p > 0 and top_p < 1.0:
+        sampling_methods.append(lambda x: apply_top_p(x, top_p))
+    if min_p != 0.0:
+        sampling_methods.append(lambda x: apply_min_p(x, min_p, min_tokens_to_keep))
+    if top_k > 0:
+        sampling_methods.append(lambda x: apply_top_k(x, top_k))
+    return sampling_methods
+
+
 def make_sampler(
     temp: float = 0.0,
     top_p: float = 0.0,
@@ -27,9 +56,6 @@ def make_sampler(
     top_n_sigma: float = 0.0,
     p_less: bool = False,
     typical_p: float = 1.0,
-    xtc_probability: float = 0.0,
-    xtc_threshold: float = 0.0,
-    xtc_special_tokens: Optional[List[int]] = None,
 ) -> Callable[[mx.array], mx.array]:
     """
     Make a sampler function for use with ``generate_step``.
@@ -56,42 +82,25 @@ def make_sampler(
         typical_p (float, optional): Locally typical sampling. Keeps the most
           typical tokens (surprisal closest to the distribution entropy) until
           their cumulative probability reaches ``typical_p``. ``1.0`` disables.
-        xtc_probability (float, optional): The probability of applying XTC
-            sampling.
-        xtc_threshold (float, optional): The threshold the probs need to reach
-            for being sampled.
-        xtc_special_tokens (list(int), optional): List of special tokens IDs to
-            be excluded from XTC sampling.
-
 
     Returns:
         Callable[mx.array, mx.array]:
             A sampler which takes log-probabilities and returns tokens.
     """
-    if xtc_special_tokens is None:
-        xtc_special_tokens = []
-
     if temp == 0:
         return lambda x: mx.argmax(x, axis=-1)
 
     temp = clamp_temperature(temp)
-    sampling_methods: list[Callable[[mx.array], mx.array]] = []
-    if top_n_sigma > 0.0:
-        sampling_methods.append(lambda x: apply_top_n_sigma(x, top_n_sigma))
-    if p_less:
-        sampling_methods.append(lambda x: apply_p_less(x, temp))
-    if typical_p > 0.0 and typical_p < 1.0:
-        sampling_methods.append(lambda x: apply_typical_p(x, typical_p))
-    if top_p > 0 and top_p < 1.0:
-        sampling_methods.append(lambda x: apply_top_p(x, top_p))
-    if min_p != 0.0:
-        sampling_methods.append(lambda x: apply_min_p(x, min_p, min_tokens_to_keep))
-    if xtc_probability > 0.0:
-        sampling_methods.append(
-            lambda x: apply_xtc(x, xtc_probability, xtc_threshold, xtc_special_tokens)
-        )
-    if top_k > 0:
-        sampling_methods.append(lambda x: apply_top_k(x, top_k))
+    sampling_methods = _build_sampling_filters(
+        temp=temp,
+        top_p=top_p,
+        min_p=min_p,
+        min_tokens_to_keep=min_tokens_to_keep,
+        top_k=top_k,
+        top_n_sigma=top_n_sigma,
+        p_less=p_less,
+        typical_p=typical_p,
+    )
 
     def sampler(logprobs: mx.array) -> mx.array:
         for method in sampling_methods:
@@ -280,6 +289,12 @@ def apply_min_p(
         raise ValueError(
             f"`min_tokens_to_keep` has to be a positive integer, but is {min_tokens_to_keep}"
         )
+    if min_p == 0.0:
+        return logprobs
+    vocab_size = logprobs.shape[-1]
+    min_tokens_to_keep = min(min_tokens_to_keep, vocab_size)
+    if min_tokens_to_keep >= vocab_size:
+        return logprobs
     return _apply_min_p(logprobs, min_p, min_tokens_to_keep)
 
 
@@ -289,6 +304,12 @@ def _apply_min_p(
     min_p: float,
     min_tokens_to_keep: int = 1,
 ) -> mx.array:
+    if min_p == 0.0:
+        return logprobs
+    vocab_size = logprobs.shape[-1]
+    min_tokens_to_keep = min(min_tokens_to_keep, vocab_size)
+    if min_tokens_to_keep >= vocab_size:
+        return logprobs
     top_logprobs = mx.max(logprobs, axis=-1, keepdims=True)
     scaled_min_p = top_logprobs + math.log(min_p)
     tokens_to_remove = logprobs < scaled_min_p
@@ -324,6 +345,7 @@ def apply_top_p(logprobs: mx.array, top_p: float) -> mx.array:
     mass_above = mx.cumsum(sorted_probs, axis=-1, reverse=True, inclusive=False)
     total_mass = mass_above[..., :1] + sorted_probs[..., :1]
     num_dropped = (mass_above >= top_p * total_mass).sum(axis=-1, keepdims=True)
+    num_dropped = mx.minimum(num_dropped, sorted_logprobs.shape[-1] - 1)
     threshold = mx.take_along_axis(sorted_logprobs, num_dropped, axis=-1)
     return mx.where(logprobs < threshold, -float("inf"), logprobs)
 
@@ -365,41 +387,109 @@ def _typical_p(logprobs: mx.array, typical_p: float) -> mx.array:
     return mx.where(cumulative_probs < typical_p, logprobs, -float("inf"))
 
 
-@partial(mx.compile, inputs=mx.random.state, outputs=mx.random.state)
-def apply_xtc(
-    logits: mx.array,
-    xtc_probability: float,
-    xtc_threshold: float,
-    xtc_special_tokens: List[int],
+def position_seed(seed: int, row_id: int, position: int) -> int:
+    """Derive a deterministic 32-bit PRNG seed for a batch row and token position."""
+    x = (int(seed) ^ 0x9E3779B9) & 0xFFFFFFFF
+    x = (x + (int(row_id) + 1) * 0x85EBCA6B) & 0xFFFFFFFF
+    x = (x ^ ((int(position) + 1) * 0xC2B2AE35)) & 0xFFFFFFFF
+    x ^= x >> 16
+    x = (x * 0x7FEB352D) & 0xFFFFFFFF
+    x ^= x >> 15
+    return int(x & 0xFFFFFFFF)
+
+
+def position_keys(
+    seed: int, row_ids: Sequence[int], positions: Sequence[int]
 ) -> mx.array:
-    """
-    Apply XTC sampling to the logits.
-
-    Args:
-        logits: The logits from the model's output.
-        xtc_probability (float): Probability of XTC sampling to happen for each token.
-        xtc_threshold (float): The threshold the probs need to reach for being sampled.
-        xtc_special_tokens (list(int)): List of special token IDs to exclude from XTC sampling.
-    """
-    if not (0 <= xtc_threshold <= 0.5):
-        raise ValueError(
-            f"`threshold` has to be a float in the [0, 0.5] interval, but is {xtc_threshold}"
-        )
-    if not (0 <= xtc_probability <= 1.0):
-        raise ValueError(
-            f"`probability` has to be a float in the [0, 1] interval, but is {xtc_probability}"
-        )
-
-    probs = mx.softmax(logits, -1)
-    mask = probs > mx.where(probs > xtc_threshold, probs, mx.inf).min()
-    if xtc_special_tokens:
-        mask[..., xtc_special_tokens] = False
-
-    return mx.where(
-        mx.random.uniform(0, 1) > xtc_probability,
-        logits,
-        mx.where(mask, -mx.inf, logits),
+    """Build per-row MLX PRNG keys from ``seed``, ``row_ids`` and ``positions``."""
+    return mx.stack(
+        [
+            mx.random.key(position_seed(seed, row, pos))
+            for row, pos in zip(row_ids, positions)
+        ]
     )
+
+
+class PositionedTargetSampler:
+    """Sampler with stateless target draws keyed by generated-token position."""
+
+    def __init__(
+        self,
+        *,
+        temperature: float,
+        top_p: float,
+        top_k: int = 0,
+        seed: Optional[int] = 0,
+        min_p: float = 0.0,
+        top_n_sigma: float = 0.0,
+        p_less: bool = False,
+        typical_p: float = 1.0,
+    ):
+        self.temperature = clamp_temperature(float(temperature))
+        self.top_p = float(top_p)
+        self.top_k = int(top_k)
+        self.min_p = float(min_p)
+        self.top_n_sigma = float(top_n_sigma)
+        self.p_less = p_less
+        self.typical_p = float(typical_p)
+        self.seed = 0 if seed is None else int(seed)
+        self._filters = (
+            _build_sampling_filters(
+                temp=self.temperature,
+                top_p=self.top_p,
+                min_p=self.min_p,
+                top_k=self.top_k,
+                top_n_sigma=self.top_n_sigma,
+                p_less=self.p_less,
+                typical_p=self.typical_p,
+            )
+            if self._uses_filters()
+            else []
+        )
+
+    def _apply_top_k(self, logprobs: mx.array) -> mx.array:
+        return apply_top_k(logprobs, self.top_k) if self.top_k > 0 else logprobs
+
+    def __call__(self, logprobs: mx.array) -> mx.array:
+        if self._filters:
+            for method in self._filters:
+                logprobs = method(logprobs)
+            return mx.random.categorical(logprobs * (1 / self.temperature))
+        logprobs = self._apply_top_k(logprobs)
+        if self.top_p > 0 and self.top_p < 1.0:
+            return top_p_sampling(logprobs, self.top_p, self.temperature)
+        return mx.random.categorical(logprobs * (1 / self.temperature))
+
+    def sample_target(
+        self,
+        logprobs: mx.array,
+        *,
+        row_ids: Sequence[int],
+        positions: Sequence[int],
+    ) -> mx.array:
+        """Draw one token per row using deterministic position-keyed PRNG streams."""
+        if logprobs.shape[0] != len(row_ids) or len(row_ids) != len(positions):
+            raise ValueError("row_ids and positions must match logprobs batch size.")
+        keys = position_keys(self.seed, row_ids, positions)
+        if self._filters:
+            for method in self._filters:
+                logprobs = method(logprobs)
+            return mx.vmap(self._sample_one, in_axes=(0, 0))(logprobs, keys)
+        logprobs = self._apply_top_k(logprobs)
+        if self.top_p > 0 and self.top_p < 1.0:
+            return mx.vmap(self._sample_top_p_one, in_axes=(0, 0))(logprobs, keys)
+        return mx.vmap(self._sample_one, in_axes=(0, 0))(logprobs, keys)
+
+    def _sample_one(self, logprobs: mx.array, key: mx.array) -> mx.array:
+        return mx.random.categorical(logprobs * (1 / self.temperature), key=key)
+
+    def _uses_filters(self) -> bool:
+        return bool(
+            self.min_p or self.top_n_sigma > 0 or self.p_less or self.typical_p < 1
+        )
+
+    def _sample_top_p_one(self, logprobs: mx.array, key: mx.array) -> mx.array:
+        return top_p_sampling(logprobs, self.top_p, self.temperature, key=key)
 
 
 @partial(mx.compile, inputs=mx.random.state, outputs=mx.random.state)

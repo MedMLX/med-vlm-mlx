@@ -59,15 +59,9 @@ from mlx_vlm.models.protocols import (
     require_generation_model,
 )
 from mlx_vlm.sample_utils import (
-    apply_min_p,
-    apply_p_less,
-    apply_top_k,
-    apply_top_n_sigma,
-    apply_top_p,
-    apply_typical_p,
+    PositionedTargetSampler,
     clamp_temperature,
     make_logits_processors,
-    top_p_sampling,
 )
 from mlx_vlm.server.runtime import runtime
 from mlx_vlm.server.state_types import (
@@ -151,106 +145,6 @@ def get_log_progress_interval():
         return DEFAULT_LOG_PROGRESS_INTERVAL
 
 
-def _position_seed(seed: int, row_id: int, position: int) -> int:
-    x = (int(seed) ^ 0x9E3779B9) & 0xFFFFFFFF
-    x = (x + (int(row_id) + 1) * 0x85EBCA6B) & 0xFFFFFFFF
-    x = (x ^ ((int(position) + 1) * 0xC2B2AE35)) & 0xFFFFFFFF
-    x ^= x >> 16
-    x = (x * 0x7FEB352D) & 0xFFFFFFFF
-    x ^= x >> 15
-    return int(x & 0xFFFFFFFF)
-
-
-def _position_keys(seed: int, row_ids: List[int], positions: List[int]) -> mx.array:
-    return mx.stack(
-        [
-            mx.random.key(_position_seed(seed, row, pos))
-            for row, pos in zip(row_ids, positions)
-        ]
-    )
-
-
-class _PositionedTargetSampler:
-    """Server sampler with stateless target draws for ragged verification."""
-
-    def __init__(
-        self,
-        *,
-        temperature: float,
-        top_p: float,
-        top_k: int = 0,
-        seed: Optional[int],
-        min_p: float = 0.0,
-        top_n_sigma: float = 0.0,
-        p_less: bool = False,
-        typical_p: float = 1.0,
-    ):
-        self.temperature = clamp_temperature(float(temperature))
-        self.top_p = float(top_p)
-        self.top_k = int(top_k)
-        self.min_p = float(min_p)
-        self.top_n_sigma = float(top_n_sigma)
-        self.p_less = p_less
-        self.typical_p = float(typical_p)
-        self.seed = DEFAULT_SEED if seed is None else int(seed)
-
-    def _apply_top_k(self, logprobs: mx.array) -> mx.array:
-        return apply_top_k(logprobs, self.top_k) if self.top_k > 0 else logprobs
-
-    def __call__(self, logprobs: mx.array) -> mx.array:
-        if self._uses_filters():
-            logprobs = self._filter(logprobs)
-            return mx.random.categorical(logprobs * (1 / self.temperature))
-        logprobs = self._apply_top_k(logprobs)
-        if self.top_p > 0 and self.top_p < 1.0:
-            return top_p_sampling(logprobs, self.top_p, self.temperature)
-        return mx.random.categorical(logprobs * (1 / self.temperature))
-
-    def sample_target(
-        self,
-        logprobs: mx.array,
-        *,
-        row_ids: List[int],
-        positions: List[int],
-    ) -> mx.array:
-        if logprobs.shape[0] != len(row_ids) or len(row_ids) != len(positions):
-            raise ValueError("row_ids and positions must match logprobs batch size.")
-        if self._uses_filters():
-            logprobs = self._filter(logprobs)
-            keys = _position_keys(self.seed, row_ids, positions)
-            return mx.vmap(self._sample_one, in_axes=(0, 0))(logprobs, keys)
-        logprobs = self._apply_top_k(logprobs)
-        keys = _position_keys(self.seed, row_ids, positions)
-        if self.top_p > 0 and self.top_p < 1.0:
-            return mx.vmap(self._sample_top_p_one, in_axes=(0, 0))(logprobs, keys)
-        return mx.vmap(self._sample_one, in_axes=(0, 0))(logprobs, keys)
-
-    def _sample_one(self, logprobs: mx.array, key: mx.array) -> mx.array:
-        return mx.random.categorical(logprobs * (1 / self.temperature), key=key)
-
-    def _uses_filters(self) -> bool:
-        return bool(
-            self.min_p or self.top_n_sigma > 0 or self.p_less or self.typical_p < 1
-        )
-
-    def _filter(self, logprobs: mx.array) -> mx.array:
-        # Match make_sampler's filter order before drawing with the position key.
-        if self.top_n_sigma > 0:
-            logprobs = apply_top_n_sigma(logprobs, self.top_n_sigma)
-        if self.p_less:
-            logprobs = apply_p_less(logprobs, self.temperature)
-        if 0 < self.typical_p < 1:
-            logprobs = apply_typical_p(logprobs, self.typical_p)
-        if 0 < self.top_p < 1:
-            logprobs = apply_top_p(logprobs, self.top_p)
-        if self.min_p:
-            logprobs = apply_min_p(logprobs, self.min_p)
-        return self._apply_top_k(logprobs)
-
-    def _sample_top_p_one(self, logprobs: mx.array, key: mx.array) -> mx.array:
-        return top_p_sampling(logprobs, self.top_p, self.temperature, key=key)
-
-
 def get_server_enable_thinking():
     """Read the default thinking mode from ``MLX_VLM_ENABLE_THINKING``."""
     raw = os.environ.get("MLX_VLM_ENABLE_THINKING")
@@ -273,18 +167,6 @@ def get_server_thinking_start_token():
 def get_server_thinking_end_token():
     """Read the configured thinking end marker, if any."""
     return os.environ.get("MLX_VLM_THINKING_END_TOKEN")
-
-
-def get_expert_cache_gb():
-    """Read ``EXPERT_CACHE_GB``; warn and return ``None`` when invalid."""
-    raw = os.environ.get("EXPERT_CACHE_GB", "")
-    if raw == "":
-        return None
-    try:
-        return float(raw)
-    except ValueError:
-        logger.warning("Invalid EXPERT_CACHE_GB=%r; ignoring.", raw)
-        return None
 
 
 def get_quantized_kv_bits():
@@ -632,7 +514,6 @@ def load_model_resources(model_path: str):
         model, processor = load(
             model_path,
             trust_remote_code=trust_remote_code,
-            expert_cache_gb=get_expert_cache_gb(),
             max_kv_size=get_configured_context_limit(),
         )
         model = require_generation_model(model)
@@ -1374,11 +1255,11 @@ class ResponseGenerator:
     ) -> Optional[Callable[[mx.array], mx.array]]:
         if args.temperature == 0:
             return None
-        return _PositionedTargetSampler(
+        return PositionedTargetSampler(
             temperature=args.temperature,
             top_p=args.top_p,
             top_k=args.top_k,
-            seed=args.seed,
+            seed=DEFAULT_SEED if args.seed is None else args.seed,
             min_p=args.min_p,
             top_n_sigma=args.top_n_sigma,
             p_less=args.p_less,

@@ -637,6 +637,23 @@ def test_gemma_multiple_images_with_padding_matches_reference(
     )
 
 
+def test_gemma_observes_updates_to_reused_prompt_mask() -> None:
+    model = make_pair().model.language_model
+    ids = mx.array([[2, 3, 4, 5]])
+    validity = mx.ones(ids.shape, dtype=mx.bool_)
+    blocks = mx.zeros(ids.shape, dtype=mx.int32)
+
+    def last_token(mask: mx.array) -> NumericArray:
+        return host(model(ids, prompt_key_validity=mask, prompt_image_blocks=blocks).logits[:, -1])
+
+    original = last_token(validity)
+    validity[0, 1] = False
+    revised = last_token(validity)
+    expected = last_token(mx.array([[True, False, True, True]]))
+    assert not np.allclose(original, expected)
+    assert_close(revised, expected)
+
+
 @pytest.mark.parametrize("left_padding", [0, 2])
 def test_gemma_cached_decode_matches_reference_after_rotation(
     left_padding: int,

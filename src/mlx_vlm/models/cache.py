@@ -326,6 +326,8 @@ class QuantizedKVCache(BaseCache):
 
     def trim(self, n: int) -> int:
         """Drop up to ``n`` trailing tokens, returning the number removed."""
+        if n <= 0:
+            return 0
         n = min(self.offset, n)
         self.offset -= n
         return n
@@ -420,6 +422,8 @@ class KVCache(BaseCache):
 
     def trim(self, n: int) -> int:
         """Drop up to ``n`` trailing tokens, returning the number removed."""
+        if n <= 0:
+            return 0
         n = min(self.offset, n)
         self.offset -= n
         return n
@@ -628,7 +632,9 @@ class RotatingKVCache(BaseCache):
 
     def trim(self, n: int) -> int:
         """Drop up to ``n`` trailing tokens from the offset and cursor."""
-        n = min(self.offset, n)
+        if not self.is_trimmable() or n <= 0:
+            return 0
+        n = min(self.offset, self.position, n)
         self.offset -= n
         self.position -= n
         return n
@@ -674,7 +680,67 @@ class RotatingKVCache(BaseCache):
         return self.keys is None
 
 
-class BatchKVCache(BaseCache):
+class _BatchLeftPaddedCache[K](BaseCache):
+    """Shared trimming and left-padded mask construction for batch caches."""
+
+    keys: K | None
+    position: int
+    offset: mx.array
+    left_padding: mx.array
+    _has_left_padding: bool | None
+
+    def is_trimmable(self) -> bool:
+        """Report that batch rows can be trimmed."""
+        return True
+
+    def trim(self, n: int) -> int:
+        """Drop up to ``n`` trailing columns from every row."""
+        if n <= 0:
+            return 0
+        n = min(self.position, n)
+        self.position -= n
+        self.offset -= n
+        return n
+
+    def empty(self) -> bool:
+        """Report whether no keys have been stored."""
+        return self.keys is None
+
+    def _needs_padding_mask(self) -> bool:
+        if self._has_left_padding is None:
+            self._has_left_padding = bool(mx.any(self.left_padding > 0).item())
+        return self._has_left_padding
+
+    def make_mask(
+        self,
+        N: int,
+        return_array: bool = False,
+        *,
+        window_size: int | None = None,
+        right_padding: mx.array | None = None,
+    ) -> mx.array | str | None:
+        """Build the four-dimensional mask for ``N`` new tokens, or a native sentinel."""
+        if (
+            not return_array
+            and right_padding is None
+            and not self._needs_padding_mask()
+        ):
+            return create_attention_mask(
+                N,
+                offset=self.position,
+                return_array=False,
+                window_size=window_size,
+            )
+        return create_causal_mask(
+            N,
+            offset=self.position,
+            left_padding=self.left_padding,
+            window_size=window_size,
+            right_padding=right_padding,
+        )
+
+
+class BatchKVCache(_BatchLeftPaddedCache[mx.array]):
     """Batched dense KV cache over left-padded rows.
 
     Each row tracks its own logical ``offset`` (negative while only padding is
@@ -709,6 +775,7 @@ class BatchKVCache(BaseCache):
         self.left_padding = mx.array(list(left_padding))
         self.offset: mx.array = mx.array([-pad for pad in left_padding])
         self.position: int = 0
+        self._has_left_padding: bool | None = any(p > 0 for p in left_padding)
 
     def update_and_fetch(
         self, keys: mx.array, values: mx.array
@@ -757,35 +824,8 @@ class BatchKVCache(BaseCache):
         if not isinstance(offset, mx.array) or not isinstance(padding, mx.array):
             raise TypeError("Batch cache offset and left padding must be MLX arrays")
         self.offset, self.left_padding = offset, padding
+        self._has_left_padding = None
         self.position = 0 if self.keys is None else self.keys.shape[2]
-
-    def is_trimmable(self) -> bool:
-        """Report that batch rows can be trimmed."""
-        return True
-
-    def trim(self, n: int) -> int:
-        """Drop up to ``n`` trailing columns from every row."""
-        n = min(self.position, n)
-        self.position -= n
-        self.offset -= n
-        return n
-
-    def make_mask(
-        self,
-        N: int,
-        return_array: bool = False,
-        *,
-        window_size: int | None = None,
-        right_padding: mx.array | None = None,
-    ) -> mx.array:
-        """Build the four-dimensional mask for ``N`` new tokens with row padding."""
-        return create_causal_mask(
-            N,
-            offset=self.position,
-            left_padding=self.left_padding,
-            window_size=window_size,
-            right_padding=right_padding,
-        )
 
     def filter(self, batch_indices: mx.array) -> None:
         """
@@ -807,6 +847,7 @@ class BatchKVCache(BaseCache):
                 self.values = self.values[..., min_left_pad:, :]
             self.position -= min_left_pad
             self.left_padding -= min_left_pad
+        self._has_left_padding = False if self.left_padding.shape[0] <= 1 else None
 
     def extend(self, other: BatchKVCache) -> None:
         """
@@ -815,7 +856,15 @@ class BatchKVCache(BaseCache):
         if self.keys is None and other.keys is None:
             self.left_padding = mx.concatenate([self.left_padding, other.left_padding])
             self.offset = mx.concatenate([self.offset, other.offset])
+            if self._has_left_padding is None or other._has_left_padding is None:
+                self._has_left_padding = None
+            else:
+                self._has_left_padding = (
+                    self._has_left_padding or other._has_left_padding
+                )
             return
+
+        prev_pos = self.position
 
         max_idx = max(self.position, other.position)
         first_len = 0 if self.keys is None else self.keys.shape[2]
@@ -860,6 +909,14 @@ class BatchKVCache(BaseCache):
             mx.concatenate([left[3], right[3]]),
         )
         self.position = max_idx
+        if self._has_left_padding is None or other._has_left_padding is None:
+            self._has_left_padding = None
+        else:
+            self._has_left_padding = (
+                self._has_left_padding
+                or other._has_left_padding
+                or (prev_pos != other.position)
+            )
 
     @classmethod
     def merge(cls, caches: Sequence[KVCache]) -> BatchKVCache:
@@ -899,10 +956,6 @@ class BatchKVCache(BaseCache):
         """Return the number of cached columns."""
         return self.position
 
-    def empty(self) -> bool:
-        """Report whether no keys have been stored."""
-        return self.keys is None
-
     @property
     def batch_size(self) -> int:
         """Return the number of rows in the batch."""
@@ -936,6 +989,7 @@ class BatchRotatingKVCache(BaseCache):
         self.position: int = 0
         self._offset = 0
         self.rotated = False
+        self._has_left_padding: bool | None = any(p > 0 for p in left_padding)
 
     def _trim(
         self, trim_size: int, v: mx.array, append: mx.array | None = None
@@ -978,7 +1032,8 @@ class BatchRotatingKVCache(BaseCache):
             # every token gets at least self.max_size context
             trim_size = self.position - self.max_size + 1
             if trim_size > 0:
-                self.left_padding -= trim_size
+                self.left_padding = mx.maximum(self.left_padding - trim_size, 0)
+                self._has_left_padding = None
             self.keys = self._trim(trim_size, self.keys, keys)
             self.values = self._trim(trim_size, self.values, values)
         assert self.keys is not None and self.values is not None
@@ -1022,14 +1077,16 @@ class BatchRotatingKVCache(BaseCache):
             self.keys = self._trim(trim_size, self.keys)
             self.values = self._trim(trim_size, self.values)
             self.position = self.max_size
-            self.left_padding -= trim_size
+            self.left_padding = mx.maximum(self.left_padding - trim_size, 0)
+            self._has_left_padding = None
 
         # Rotate
         if self.position == self.max_size:
             self.rotated = True
             self.position = 0
         if self.rotated:
-            self.left_padding -= S
+            self.left_padding = mx.maximum(self.left_padding - S, 0)
+            self._has_left_padding = None
 
         # Assign
         self.keys[..., self.position : self.position + S, :] = keys
@@ -1073,6 +1130,7 @@ class BatchRotatingKVCache(BaseCache):
         if not isinstance(offset, mx.array) or not isinstance(padding, mx.array):
             raise TypeError("Batch cache offset and left padding must be MLX arrays")
         self.offset, self.left_padding = offset, padding
+        self._has_left_padding = None
 
     @property
     def meta_state(self) -> tuple[str, str, str, str]:
@@ -1099,11 +1157,13 @@ class BatchRotatingKVCache(BaseCache):
 
     def is_trimmable(self) -> bool:
         """Report whether the cache has not rotated yet."""
-        return self._offset < self.max_size
+        return not self.rotated and self._offset < self.max_size
 
     def trim(self, n: int) -> int:
         """Drop up to ``n`` trailing columns from every row."""
-        n = min(self._offset, n)
+        if not self.is_trimmable() or n <= 0:
+            return 0
+        n = min(self._offset, self.position, n)
         self._offset -= n
         self.position -= n
         self.offset -= n
@@ -1113,14 +1173,32 @@ class BatchRotatingKVCache(BaseCache):
         """Reject quantization; batch rotating caches have no quantized layout."""
         raise NotImplementedError("BatchRotatingKVCache Quantization NYI")
 
+    def has_left_padding(self) -> bool:
+        """Report whether any row in the batch has nonzero left padding."""
+        if self._has_left_padding is None:
+            self._has_left_padding = bool(mx.any(self.left_padding > 0).item())
+        return self._has_left_padding
+
+    @property
+    def buffer_offset(self) -> int:
+        """Return the shared buffer column offset across batch rows."""
+        return self._offset
+
     def make_mask(
         self, N: int, window_size: Optional[int] = None, return_array: bool = False
-    ) -> mx.array:
+    ) -> mx.array | str | None:
         """Build the four-dimensional mask for ``N`` new tokens.
 
         Rows that already rotated have their window columns rolled back into
         temporal order so each query sees the correct keys.
         """
+        effective_window = self.max_size if window_size is None else window_size
+        if (
+            not return_array
+            and not self.has_left_padding()
+            and min(self.max_size - 1, self._offset) + N <= effective_window
+        ):
+            return None if N == 1 else "causal"
         left_padding = self.left_padding
         window_size = window_size or self.max_size
         offset = min(self.max_size - 1, self._offset)
@@ -1158,6 +1236,7 @@ class BatchRotatingKVCache(BaseCache):
             self.values = self.values[batch_indices]
         self.offset = self.offset[batch_indices]
         self.left_padding = self.left_padding[batch_indices]
+        self._has_left_padding = None
 
     def extend(self, other: BatchRotatingKVCache) -> None:
         """
@@ -1166,6 +1245,12 @@ class BatchRotatingKVCache(BaseCache):
         if self.keys is None and other.keys is None:
             self.left_padding = mx.concatenate([self.left_padding, other.left_padding])
             self.offset = mx.concatenate([self.offset, other.offset])
+            if self._has_left_padding is None or other._has_left_padding is None:
+                self._has_left_padding = None
+            else:
+                self._has_left_padding = (
+                    self._has_left_padding or other._has_left_padding
+                )
             return
 
         if (self.rotated != other.rotated) or self.position != other.position:
@@ -1204,7 +1289,7 @@ class BatchRotatingKVCache(BaseCache):
                 pad = [(0, 0), (0, 0), (left, right), (0, 0)]
                 k = mx.pad(k, pad)
                 v = mx.pad(v, pad)
-            left_padding = c.left_padding + left
+            left_padding = mx.maximum(c.left_padding, 0) + left
             return k, v, c.offset, left_padding
 
         left = pad(self)
@@ -1217,6 +1302,7 @@ class BatchRotatingKVCache(BaseCache):
         )
         self.position = max_idx
         self._offset = max(self._offset, other._offset)
+        self._has_left_padding = None
 
     @classmethod
     def merge(cls, caches: Sequence[RotatingKVCache]) -> BatchRotatingKVCache:
@@ -1283,7 +1369,7 @@ class BatchRotatingKVCache(BaseCache):
 # MLX-VLM cache extensions.
 
 
-class BatchQuantizedKVCache(BaseCache):
+class BatchQuantizedKVCache(_BatchLeftPaddedCache[QuantizedTensor]):
     """Batch-aware quantized KV cache for continuous batching.
 
     Mirrors ``BatchKVCache`` but stores keys/values in quantized form
@@ -1308,6 +1394,7 @@ class BatchQuantizedKVCache(BaseCache):
         self.position: int = 0
         self.group_size = group_size
         self.bits = bits
+        self._has_left_padding: bool | None = any(p > 0 for p in left_padding)
 
     def update_and_fetch(
         self, keys: mx.array, values: mx.array
@@ -1374,6 +1461,7 @@ class BatchQuantizedKVCache(BaseCache):
             self.values = _map_packed(lambda v: v[batch_indices], self.values)
         self.offset = self.offset[batch_indices]
         self.left_padding = self.left_padding[batch_indices]
+        self._has_left_padding = None
 
         min_lp = parse_int(self.left_padding.min().item())
         if min_lp > 0:
@@ -1383,13 +1471,22 @@ class BatchQuantizedKVCache(BaseCache):
                 self.values = _map_packed(lambda v: v[..., min_lp:, :], self.values)
             self.position -= min_lp
             self.left_padding -= min_lp
+        self._has_left_padding = False if self.left_padding.shape[0] <= 1 else None
 
     def extend(self, other: "BatchQuantizedKVCache"):
         """Concatenate *other* batch into this cache along the batch dim."""
         if self.keys is None and other.keys is None:
             self.left_padding = mx.concatenate([self.left_padding, other.left_padding])
             self.offset = mx.concatenate([self.offset, other.offset])
+            if self._has_left_padding is None or other._has_left_padding is None:
+                self._has_left_padding = None
+            else:
+                self._has_left_padding = (
+                    self._has_left_padding or other._has_left_padding
+                )
             return
+
+        prev_pos = self.position
 
         max_idx = max(self.position, other.position)
         self_len = 0 if self.keys is None else self.keys[0].shape[-2]
@@ -1464,6 +1561,14 @@ class BatchQuantizedKVCache(BaseCache):
         self.offset = mx.concatenate([so, oo])
         self.left_padding = mx.concatenate([slp, olp])
         self.position = max_idx
+        if self._has_left_padding is None or other._has_left_padding is None:
+            self._has_left_padding = None
+        else:
+            self._has_left_padding = (
+                self._has_left_padding
+                or other._has_left_padding
+                or (prev_pos != other.position)
+            )
 
     @property
     def state(
@@ -1488,6 +1593,7 @@ class BatchQuantizedKVCache(BaseCache):
         if not isinstance(offset, mx.array) or not isinstance(padding, mx.array):
             raise TypeError("Batch cache offset and left padding must be MLX arrays")
         self.offset, self.left_padding = offset, padding
+        self._has_left_padding = None
         self.position = self.keys[0].shape[2] if self.keys is not None else 0
 
     @property
@@ -1499,21 +1605,6 @@ class BatchQuantizedKVCache(BaseCache):
     def meta_state(self, v: StateTree) -> None:
         self.position, self.group_size, self.bits = _metadata_ints(v, 3)
 
-    def is_trimmable(self) -> bool:
-        """Report that batch rows can be trimmed."""
-        return True
-
-    def trim(self, n: int) -> int:
-        """Drop up to ``n`` trailing columns from every row."""
-        n = min(self.position, n)
-        self.position -= n
-        self.offset -= n
-        return n
-
-    def empty(self) -> bool:
-        """Report whether no keys have been stored."""
-        return self.keys is None
-
     @property
     def batch_size(self) -> int:
         """Return the number of rows in the batch."""
@@ -1521,20 +1612,3 @@ class BatchQuantizedKVCache(BaseCache):
             assert self.values is not None
             return int(self.keys[0].shape[0])
         return int(self.left_padding.shape[0])
-
-    def make_mask(
-        self,
-        N: int,
-        return_array: bool = False,
-        *,
-        window_size: int | None = None,
-        right_padding: mx.array | None = None,
-    ) -> mx.array:
-        """Build the four-dimensional mask for ``N`` new tokens with row padding."""
-        return create_causal_mask(
-            N,
-            offset=self.position,
-            left_padding=self.left_padding,
-            window_size=window_size,
-            right_padding=right_padding,
-        )

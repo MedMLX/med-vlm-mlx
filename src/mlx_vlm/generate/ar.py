@@ -82,11 +82,10 @@ from mlx_vlm.models.protocols import (
 )
 from mlx_vlm.prompt_utils import apply_chat_template
 from mlx_vlm.sample_utils import (
-    apply_top_k,
+    PositionedTargetSampler,
     clamp_temperature,
     make_logits_processors,
     make_sampler,
-    top_p_sampling,
 )
 from mlx_vlm.tokenizer_utils import make_streaming_detokenizer
 from mlx_vlm.utils import (
@@ -122,25 +121,6 @@ def _get_batch_cache_eval_interval() -> int:
         return DEFAULT_CACHE_EVAL_INTERVAL
 
 
-def _position_seed(seed: int, row_id: int, position: int) -> int:
-    x = (int(seed) ^ 0x9E3779B9) & 0xFFFFFFFF
-    x = (x + (int(row_id) + 1) * 0x85EBCA6B) & 0xFFFFFFFF
-    x = (x ^ ((int(position) + 1) * 0xC2B2AE35)) & 0xFFFFFFFF
-    x ^= x >> 16
-    x = (x * 0x7FEB352D) & 0xFFFFFFFF
-    x ^= x >> 15
-    return int(x & 0xFFFFFFFF)
-
-
-def _position_keys(seed: int, row_ids: List[int], positions: List[int]) -> mx.array:
-    return mx.stack(
-        [
-            mx.random.key(_position_seed(seed, row, pos))
-            for row, pos in zip(row_ids, positions)
-        ]
-    )
-
-
 def _array_float_list(value: mx.array) -> list[float]:
     """Read a vector of real log probabilities at the native array boundary."""
     values = array_number_rows(mx.reshape(value, (1, -1)))[0]
@@ -157,53 +137,6 @@ def _array_float_rows(value: mx.array) -> list[list[float]]:
     return [
         [float(item) for item in row if isinstance(item, (int, float))] for row in rows
     ]
-
-
-class _PositionedTargetSampler:
-    """Sampler with stateless target draws keyed by generated-token position."""
-
-    def __init__(
-        self,
-        *,
-        temperature: float,
-        top_p: float,
-        top_k: int = 0,
-        seed: int,
-    ):
-        self.temperature = clamp_temperature(float(temperature))
-        self.top_p = float(top_p)
-        self.top_k = int(top_k)
-        self.seed = int(seed)
-
-    def _apply_top_k(self, logprobs: mx.array) -> mx.array:
-        return apply_top_k(logprobs, self.top_k) if self.top_k > 0 else logprobs
-
-    def __call__(self, logprobs: mx.array) -> mx.array:
-        logprobs = self._apply_top_k(logprobs)
-        if self.top_p > 0 and self.top_p < 1.0:
-            return top_p_sampling(logprobs, self.top_p, self.temperature)
-        return mx.random.categorical(logprobs * (1 / self.temperature))
-
-    def sample_target(
-        self,
-        logprobs: mx.array,
-        *,
-        row_ids: List[int],
-        positions: List[int],
-    ) -> mx.array:
-        if logprobs.shape[0] != len(row_ids) or len(row_ids) != len(positions):
-            raise ValueError("row_ids and positions must match logprobs batch size.")
-        logprobs = self._apply_top_k(logprobs)
-        keys = _position_keys(self.seed, row_ids, positions)
-        if self.top_p > 0 and self.top_p < 1.0:
-            return mx.vmap(self._sample_top_p_one, in_axes=(0, 0))(logprobs, keys)
-        return mx.vmap(self._sample_one, in_axes=(0, 0))(logprobs, keys)
-
-    def _sample_one(self, logprobs: mx.array, key: mx.array) -> mx.array:
-        return mx.random.categorical(logprobs * (1 / self.temperature), key=key)
-
-    def _sample_top_p_one(self, logprobs: mx.array, key: mx.array) -> mx.array:
-        return top_p_sampling(logprobs, self.top_p, self.temperature, key=key)
 
 
 def normalize_resize_shape(values: object) -> tuple[int, int] | None:
@@ -338,7 +271,7 @@ def generate_step(
             and not p_less
             and typical_p == 1.0
         ):
-            sampler = _PositionedTargetSampler(
+            sampler = PositionedTargetSampler(
                 temperature=temperature,
                 top_p=top_p,
                 top_k=top_k,

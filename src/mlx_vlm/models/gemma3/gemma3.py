@@ -229,9 +229,17 @@ class Model(nn.Module):
         if pixel_values is None:
             if bool(mx.any(input_ids == self.config.image_token_index).item()):
                 raise ValueError("Gemma image placeholders require pixel_values")
-            validity, blocks = image_attention_metadata(
-                input_ids, mask, self.config.image_token_index
-            )
+            if mask is None:
+                if input_ids.ndim != 2 or input_ids.shape[1] == 0:
+                    raise ValueError(
+                        "Gemma input_ids must be a nonempty [batch, sequence] array"
+                    )
+                validity = mx.ones(input_ids.shape, dtype=mx.bool_)
+                blocks = mx.zeros(input_ids.shape, dtype=mx.int32)
+            else:
+                validity, blocks = image_attention_metadata(
+                    input_ids, mask, self.config.image_token_index
+                )
             return InputEmbeddingsFeatures(
                 inputs_embeds=self.language_model.model.embed_tokens(input_ids),
                 prompt_key_validity=validity,

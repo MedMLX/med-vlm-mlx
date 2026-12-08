@@ -7,7 +7,7 @@ from typing import Optional, cast
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_vlm.contracts import AttentionCache, CacheComponent, ModelArgument
+from mlx_vlm.contracts import AttentionCache, CacheComponent, ModelArgument, evaluate
 from mlx_vlm.models.base import (
     LanguageModelOutput,
     create_attention_mask,
@@ -24,6 +24,18 @@ from mlx_vlm.models.gemma3.config import TextConfig
 from mlx_vlm.models.rope_utils import initialize_rope
 
 
+@partial(mx.compile, shapeless=True)
+def _gemma_rms_norm(x: mx.array, weight: mx.array, eps: float) -> mx.array:
+    """Fused Gemma RMS normalization scaling by ``1 + weight``."""
+    return mx.fast.rms_norm(x, 1.0 + weight, eps)
+
+
+@partial(mx.compile, shapeless=True)
+def _gelu_mul(gate: mx.array, up: mx.array) -> mx.array:
+    """Fused tanh-approximate GELU gating."""
+    return nn.gelu_approx(gate) * up
+
+
 class RMSNorm(nn.Module):
     """Gemma RMS norm: normalized input is scaled by ``1 + weight``.
 
@@ -38,7 +50,7 @@ class RMSNorm(nn.Module):
 
     def __call__(self, x: mx.array):
         """Normalize the last axis and scale by ``1 + weight``."""
-        return mx.fast.rms_norm(x, 1.0 + self.weight, self.eps)
+        return _gemma_rms_norm(x, self.weight, self.eps)
 
 
 class Attention(nn.Module):
@@ -96,6 +108,9 @@ class Attention(nn.Module):
         cache: AttentionCache | None = None,
         prompt_mask: mx.array | None = None,
         image_blocks: mx.array | None = None,
+        *,
+        prompt_offset: int | None = None,
+        mask_cache: dict[tuple[bool, int, int, int], mx.array] | None = None,
     ) -> mx.array:
         """Attend over ``x`` of shape ``(batch, length, hidden)``.
 
@@ -116,8 +131,8 @@ class Attention(nn.Module):
         """
         if (
             prompt_mask is not None
-            and isinstance(cache, RotatingKVCache)
-            and cache.keep
+            and isinstance(cache, (RotatingKVCache, BatchRotatingKVCache))
+            and getattr(cache, "keep", 0)
         ):
             raise ValueError(
                 "Gemma image attention requires a rotating cache with keep=0"
@@ -138,7 +153,11 @@ class Attention(nn.Module):
 
         # RoPE excludes each row's left padding; the prompt mask uses shared
         # padded columns. A batched cache therefore supplies two coordinates.
-        offset = prompt_position(cache)
+        offset = (
+            (prompt_position(cache) if prompt_offset is None else prompt_offset)
+            if prompt_mask is not None
+            else 0
+        )
         if cache is not None:
             queries = self.rope(queries, offset=cache.offset)
             keys = self.rope(keys, offset=cache.offset)
@@ -150,22 +169,30 @@ class Attention(nn.Module):
         if prompt_mask is not None:
             # A full rotating cache returns keys in ring-buffer order during
             # single-token decode, so roll the mask columns to match.
+            key_len = kv_sequence_length(keys)
             rotation = (
-                cache.position
+                cache.position % cache.max_size
                 if isinstance(cache, (RotatingKVCache, BatchRotatingKVCache))
                 and L == 1
-                and kv_sequence_length(keys) == cache.max_size
+                and key_len == cache.max_size
+                and (not isinstance(cache, BatchRotatingKVCache) or cache.rotated)
                 else 0
             )
-            mask = cached_attention_mask(
-                prompt_mask,
-                offset,
-                L,
-                kv_sequence_length(keys),
-                self.window_size,
-                rotation,
-                image_blocks=image_blocks,
-            )
+            cache_key = (self.is_sliding, offset, key_len, rotation)
+            if mask_cache is not None and cache_key in mask_cache:
+                mask = mask_cache[cache_key]
+            else:
+                mask = cached_attention_mask(
+                    prompt_mask,
+                    offset,
+                    L,
+                    key_len,
+                    self.window_size,
+                    rotation,
+                    image_blocks=image_blocks,
+                )
+                if mask_cache is not None:
+                    mask_cache[cache_key] = mask
         elif isinstance(mask, mx.array):
             key_len = kv_sequence_length(keys)
             if mask.shape[-1] != key_len:
@@ -198,7 +225,7 @@ class MLP(nn.Module):
         """Apply the gated tanh-approximate GELU feed-forward."""
         # Gemma uses the tanh-approximate GELU (``gelu_pytorch_tanh`` in
         # Transformers, the default of ``jax.nn.gelu``), not the exact erf form.
-        return self.down_proj(nn.gelu_approx(self.gate_proj(x)) * self.up_proj(x))
+        return self.down_proj(_gelu_mul(self.gate_proj(x), self.up_proj(x)))
 
 
 @partial(mx.compile, shapeless=True)
@@ -222,6 +249,17 @@ def clip_residual(x: mx.array, y: mx.array | None = None):
     return mx.clip(x.astype(mx.float32) + y.astype(mx.float32), -bound, bound).astype(
         mx.float16
     )
+
+
+@partial(mx.compile, shapeless=True)
+def _post_norm_clip_residual(
+    residual: mx.array,
+    branch: mx.array,
+    weight: mx.array,
+    eps: float,
+) -> mx.array:
+    """Apply Gemma post-norm and float16-safe residual addition in one graph."""
+    return clip_residual(residual + mx.fast.rms_norm(branch, 1.0 + weight, eps))
 
 
 class TransformerBlock(nn.Module):
@@ -252,6 +290,9 @@ class TransformerBlock(nn.Module):
         cache: KVCache | RotatingKVCache | AttentionCache | None = None,
         prompt_mask: mx.array | None = None,
         image_blocks: mx.array | None = None,
+        *,
+        prompt_offset: int | None = None,
+        mask_cache: dict[tuple[bool, int, int, int], mx.array] | None = None,
     ) -> mx.array:
         """Apply the attention and MLP residual blocks to ``x``.
 
@@ -264,21 +305,29 @@ class TransformerBlock(nn.Module):
 
         # Self-attention block
         r = self.self_attn(
-            self.input_layernorm(x), mask, cache, prompt_mask, image_blocks
+            self.input_layernorm(x),
+            mask,
+            cache,
+            prompt_mask,
+            image_blocks,
+            prompt_offset=prompt_offset,
+            mask_cache=mask_cache,
         )
-        h = self.post_attention_layernorm(r)
-
-        # Add residual connection with overflow protection for float16
-        h = clip_residual(x + h)
+        h = _post_norm_clip_residual(
+            x,
+            r,
+            self.post_attention_layernorm.weight,
+            self.post_attention_layernorm.eps,
+        )
 
         # MLP block
         r = self.mlp(self.pre_feedforward_layernorm(h))
-        out = self.post_feedforward_layernorm(r)
-
-        # Add residual connection with overflow protection for float16
-        out = clip_residual(h + out)
-
-        return out
+        return _post_norm_clip_residual(
+            h,
+            r,
+            self.post_feedforward_layernorm.weight,
+            self.post_feedforward_layernorm.eps,
+        )
 
 
 class Gemma3Model(nn.Module):
@@ -305,6 +354,7 @@ class Gemma3Model(nn.Module):
             for layer_idx in range(config.num_hidden_layers)
         ]
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self._prompt_meta_cache: tuple[mx.array, mx.array, bool, bool] | None = None
 
     def __call__(
         self,
@@ -385,56 +435,123 @@ class Gemma3Model(nn.Module):
         if cache is None:
             cache = [None] * len(self.layers)
 
-        if prompt_mask is not None and inputs_embeds is not None:
-            # A True entry right of this step's last key means a query here would
-            # need a later key of its image block, which does not exist yet:
-            # the step boundary splits that block.
-            offset = prompt_position(cache[0] if cache else None)
-            end = offset + h.shape[1]
-            if end > prompt_mask.shape[-1]:
-                raise ValueError(
-                    "Gemma prefill mask must cover the complete cached prompt"
-                )
-            if prompt_image_blocks is not None and end < prompt_image_blocks.shape[1]:
-                splits_image = bool(
-                    mx.any(
-                        (prompt_image_blocks[:, end - 1] > 0)
-                        & (
-                            prompt_image_blocks[:, end - 1]
-                            == prompt_image_blocks[:, end]
-                        )
-                    ).item()
-                )
-            elif attention_mask_4d is not None:
-                splits_image = bool(
-                    mx.any(attention_mask_4d[:, :, offset:end, end:]).item()
-                )
+        global_cache = next(
+            (
+                c
+                for layer, c in zip(self.layers, cache)
+                if not layer.self_attn.is_sliding
+            ),
+            None,
+        )
+        local_cache = next(
+            (c for layer, c in zip(self.layers, cache) if layer.self_attn.is_sliding),
+            None,
+        )
+
+        all_valid = False
+        has_images = True
+        if prompt_key_validity is not None and prompt_image_blocks is not None:
+            in_cached_decode = (
+                inputs_embeds is None
+                and h.shape[1] == 1
+                and any(c is not None for c in cache)
+            )
+            cached_meta = self._prompt_meta_cache
+            if (
+                in_cached_decode
+                and cached_meta is not None
+                and cached_meta[0] is prompt_key_validity
+                and cached_meta[1] is prompt_image_blocks
+            ):
+                all_valid, has_images = cached_meta[2], cached_meta[3]
             else:
-                splits_image = False
-            if splits_image:
-                raise ValueError(
-                    "Gemma prefill boundary splits a bidirectional image block"
+                all_valid_arr = mx.all(prompt_key_validity)
+                has_images_arr = mx.any(prompt_image_blocks > 0)
+                evaluate(all_valid_arr, has_images_arr)
+                all_valid, has_images = (
+                    bool(all_valid_arr.item()),
+                    bool(has_images_arr.item()),
                 )
-        if mask is not None and prompt_mask is not None:
-            raise ValueError("Provide either mask or attention_mask_4d, not both")
+                self._prompt_meta_cache = (
+                    prompt_key_validity,
+                    prompt_image_blocks,
+                    all_valid,
+                    has_images,
+                )
+
+        global_offset: int | None = None
+        local_offset: int | None = None
+        if prompt_mask is not None:
+            for c in cache:
+                if isinstance(c, (RotatingKVCache, BatchRotatingKVCache)) and getattr(
+                    c, "keep", 0
+                ):
+                    raise ValueError(
+                        "Gemma image attention requires a rotating cache with keep=0"
+                    )
+            global_offset = prompt_position(
+                global_cache
+                if global_cache is not None
+                else (cache[0] if cache else None)
+            )
+            if inputs_embeds is not None:
+                # A True entry right of this step's last key means a query here would
+                # need a later key of its image block, which does not exist yet:
+                # the step boundary splits that block.
+                end = global_offset + h.shape[1]
+                if end > prompt_mask.shape[-1]:
+                    raise ValueError(
+                        "Gemma prefill mask must cover the complete cached prompt"
+                    )
+                if (
+                    prompt_image_blocks is not None
+                    and has_images
+                    and end < prompt_image_blocks.shape[1]
+                ):
+                    splits_image = bool(
+                        mx.any(
+                            (prompt_image_blocks[:, end - 1] > 0)
+                            & (
+                                prompt_image_blocks[:, end - 1]
+                                == prompt_image_blocks[:, end]
+                            )
+                        ).item()
+                    )
+                elif attention_mask_4d is not None:
+                    splits_image = bool(
+                        mx.any(attention_mask_4d[:, :, global_offset:end, end:]).item()
+                    )
+                else:
+                    splits_image = False
+                if splits_image:
+                    raise ValueError(
+                        "Gemma prefill boundary splits a bidirectional image block"
+                    )
+
+            if mask is not None:
+                raise ValueError("Provide either mask or attention_mask_4d, not both")
+
+            if prompt_key_validity is not None and all_valid:
+                prompt_length = prompt_key_validity.shape[1]
+                if not has_images:
+                    prompt_mask = None
+                    prompt_image_blocks = None
+                elif global_offset >= prompt_length:
+                    if (
+                        local_cache is None
+                        or not isinstance(local_cache, BatchRotatingKVCache)
+                        or not local_cache.has_left_padding()
+                    ):
+                        prompt_mask = None
+                        prompt_image_blocks = None
+                    else:
+                        local_offset = prompt_position(local_cache)
+                        if local_offset >= prompt_length:
+                            prompt_mask = None
+                            prompt_image_blocks = None
+
         global_mask = sliding_window_mask = None
         if mask is None and prompt_mask is None:
-            global_cache = next(
-                (
-                    c
-                    for layer, c in zip(self.layers, cache)
-                    if not layer.self_attn.is_sliding
-                ),
-                None,
-            )
-            local_cache = next(
-                (
-                    c
-                    for layer, c in zip(self.layers, cache)
-                    if layer.self_attn.is_sliding
-                ),
-                None,
-            )
             global_mask = create_attention_mask(h, global_cache)
             if h.shape[1] > 1 and (
                 local_cache is None
@@ -447,19 +564,67 @@ class Gemma3Model(nn.Module):
                 sliding_window_mask = create_attention_mask(
                     h, local_cache, window_size=self.window_size
                 )
+        elif (
+            prompt_mask is not None and local_offset is None and local_cache is not None
+        ):
+            if local_cache is global_cache or (
+                isinstance(local_cache, RotatingKVCache)
+                and isinstance(global_cache, KVCache)
+                and local_cache.offset == global_cache.offset
+            ):
+                local_offset = global_offset
+            else:
+                local_offset = prompt_position(local_cache)
 
+        mask_cache: dict[tuple[bool, int, int, int], mx.array] | None = (
+            {} if prompt_mask is not None else None
+        )
         for i, (layer, c) in enumerate(zip(self.layers, cache)):
             is_global = (
                 i % self.sliding_window_pattern == self.sliding_window_pattern - 1
             )
 
             local_mask = mask
+            layer_offset: int | None = None
             if mask is None and prompt_mask is None and is_global:
                 local_mask = global_mask
             elif mask is None and prompt_mask is None:
                 local_mask = sliding_window_mask
+            elif prompt_mask is not None:
+                ref_cache = global_cache if is_global else local_cache
+                ref_offset = global_offset if is_global else local_offset
+                if c is None and ref_cache is None:
+                    layer_offset = 0
+                elif c is ref_cache:
+                    layer_offset = ref_offset
+                elif (
+                    (
+                        isinstance(c, KVCache)
+                        and isinstance(ref_cache, KVCache)
+                        and c.offset == ref_cache.offset
+                    )
+                    or (
+                        isinstance(c, RotatingKVCache)
+                        and isinstance(ref_cache, RotatingKVCache)
+                        and c.offset == ref_cache.offset
+                    )
+                    or (
+                        isinstance(c, BatchRotatingKVCache)
+                        and isinstance(ref_cache, BatchRotatingKVCache)
+                        and c.buffer_offset == ref_cache.buffer_offset
+                    )
+                ):
+                    layer_offset = ref_offset
 
-            h = layer(h, local_mask, c, prompt_mask, prompt_image_blocks)
+            h = layer(
+                h,
+                local_mask,
+                c,
+                prompt_mask,
+                prompt_image_blocks,
+                prompt_offset=layer_offset,
+                mask_cache=mask_cache,
+            )
 
         return self.norm(h)
 
