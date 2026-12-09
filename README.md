@@ -160,8 +160,9 @@ The server binds 127.0.0.1:8080 by default; schemas are at `/docs` while it runs
 ## Use with MedMLX
 
 Run MedGemma from an MCP client with the [MedMLX MCP server](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md).
-MedMLX manages a separate environment for `medgemma`. Supply local weights as
-`weights_path`; see the [bridge guide](https://github.com/MedMLX/medmlx/blob/main/docs/medvlm-bridge.md).
+Use `medgemma` for versions 1 and 1.5. For MedGemma 2 E4B or 26B-A4B, use
+`medgemma-2` in MedMLX, which manages a separate Gemma 4 runtime. Both adapters
+accept a local checkpoint folder as `weights_path`. [Bridge guide](https://github.com/MedMLX/medmlx/blob/main/docs/medvlm-bridge.md).
 
 ```sh
 uv tool install --python 3.13 "medmlx[mcp]"
