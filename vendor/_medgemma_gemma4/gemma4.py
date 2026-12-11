@@ -24,6 +24,24 @@ def masked_scatter(input_tensor, mask, source):
     )
 
 
+def _masked_scatter_tokens(
+    input_tensor: mx.array, token_mask: mx.array, source: mx.array
+) -> mx.array:
+    """Replace masked token rows in ``[B, L, H]`` without broadcasting cumsum over H."""
+    hidden = input_tensor.shape[-1]
+    src_tokens = source.reshape(-1, hidden)
+    if src_tokens.shape[0] == 0:
+        return input_tensor
+    flat_mask = token_mask.reshape(-1)
+    indices = mx.cumsum(flat_mask.astype(mx.int32)) - 1
+    aligned = src_tokens[indices % src_tokens.shape[0]]
+    return mx.where(
+        mx.expand_dims(flat_mask, -1),
+        aligned,
+        input_tensor.reshape(-1, hidden),
+    ).reshape(input_tensor.shape)
+
+
 class MultimodalEmbedder(nn.Module):
     """Projects soft tokens from vision/audio into language model space."""
 
@@ -125,10 +143,7 @@ class Model(nn.Module):
                     mx.eval(features)
                     vision_cache.put(cache_key, features)
 
-            mask_expanded = mx.broadcast_to(
-                mx.expand_dims(input_ids == token_id, -1), inputs_embeds.shape
-            )
-            return masked_scatter(inputs_embeds, mask_expanded, features)
+            return _masked_scatter_tokens(inputs_embeds, input_ids == token_id, features)
 
         def _encode_vision(pixels, position_ids=None):
             return self.embed_vision(self.vision_tower(pixels, position_ids))

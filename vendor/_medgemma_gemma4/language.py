@@ -1,4 +1,4 @@
-from functools import partial
+from functools import lru_cache, partial
 from typing import List, Optional
 
 import mlx.core as mx
@@ -11,12 +11,54 @@ from med_vlm_mlx.models.base import (
     create_causal_mask,
     scaled_dot_product_attention,
 )
-from med_vlm_mlx.models.cache import BatchKVCache, BatchRotatingKVCache, KVCache, RotatingKVCache
+from med_vlm_mlx.models.cache import (
+    BatchKVCache,
+    BatchRotatingKVCache,
+    KVCache,
+    RotatingKVCache,
+)
 from _medgemma_gemma4.rope import initialize_rope
 from _medgemma_gemma4.config import TextConfig
+
+
 @partial(mx.compile, shapeless=True)
 def geglu(gate, x):
     return nn.gelu_approx(gate) * x
+
+
+@partial(mx.compile, shapeless=True)
+def _post_norm_residual(residual: mx.array, h: mx.array, weight: mx.array, eps: float) -> mx.array:
+    return residual + mx.fast.rms_norm(h, weight, eps)
+
+
+@partial(mx.compile, shapeless=True)
+def _post_norm_residual_scale(
+    residual: mx.array,
+    h: mx.array,
+    weight: mx.array,
+    eps: float,
+    layer_scalar: mx.array,
+) -> mx.array:
+    return (residual + mx.fast.rms_norm(h, weight, eps)) * layer_scalar
+
+
+@partial(mx.compile, shapeless=True)
+def _experts_combine(y: mx.array, top_k_weights: mx.array) -> mx.array:
+    return (mx.expand_dims(top_k_weights, -1) * y).sum(-2)
+
+
+@lru_cache(maxsize=8)
+def _make_router_topk(top_k: int):
+    @mx.compile
+    def _topk(expert_scores: mx.array, per_expert_scale: mx.array):
+        top_k_indices = mx.argpartition(expert_scores, kth=-top_k, axis=-1)[..., -top_k:]
+        top_k_indices = mx.stop_gradient(top_k_indices)
+        top_k_weights = mx.take_along_axis(expert_scores, top_k_indices, axis=-1)
+        top_k_weights = mx.softmax(top_k_weights, axis=-1)
+        top_k_weights = top_k_weights * per_expert_scale[top_k_indices]
+        return top_k_indices, top_k_weights
+
+    return _topk
 
 
 class RMSNormNoScale(nn.Module):
@@ -78,23 +120,20 @@ class Router(nn.Module):
         self.scale = mx.ones((config.hidden_size,))
         self.per_expert_scale = mx.ones((config.num_experts,))
         self._root_size = config.hidden_size**-0.5
+        self._scaled_weight_cache: tuple[mx.array, mx.array] | None = None
 
     def __call__(self, x: mx.array):
-        x = mx.fast.rms_norm(x, self.scale * self._root_size, self.eps)
-
+        cached = self._scaled_weight_cache
+        if cached is not None and cached[0] is self.scale:
+            scaled_weight = cached[1]
+        else:
+            scaled_weight = self.scale * self._root_size
+            self._scaled_weight_cache = (self.scale, scaled_weight)
+        x = mx.fast.rms_norm(x, scaled_weight, self.eps)
         expert_scores = self.proj(x)
-
-        top_k_indices = mx.argpartition(
-            expert_scores, kth=-self.config.top_k_experts, axis=-1
+        return _make_router_topk(self.config.top_k_experts)(
+            expert_scores, self.per_expert_scale
         )
-        top_k_indices = top_k_indices[..., -self.config.top_k_experts :]
-
-        top_k_indices = mx.stop_gradient(top_k_indices)
-        top_k_weights = mx.take_along_axis(expert_scores, top_k_indices, axis=-1)
-        top_k_weights = mx.softmax(top_k_weights, axis=-1)
-        top_k_weights = top_k_weights * self.per_expert_scale[top_k_indices]
-
-        return top_k_indices, top_k_weights
 
 
 class GeGLU(nn.Module):
@@ -122,9 +161,8 @@ class Experts(nn.Module):
     def __call__(
         self, x: mx.array, top_k_indices: mx.array, top_k_weights: mx.array
     ) -> mx.array:
-        w = mx.expand_dims(top_k_weights, -1)
         y = self.switch_glu(x, top_k_indices)
-        return (w * y).sum(-2)
+        return _experts_combine(y, top_k_weights)
 
 
 class Attention(nn.Module):
@@ -224,7 +262,7 @@ class Attention(nn.Module):
             else:
                 values = self.v_proj(x).reshape(B, L, self.n_kv_heads, self.head_dim)
 
-            offset = mx.array(cache.offset) if cache is not None else 0
+            offset = cache.offset if cache is not None else 0
 
             keys = self.k_norm(keys)
             keys = keys.transpose(0, 2, 1, 3)
@@ -239,8 +277,19 @@ class Attention(nn.Module):
         queries = queries.transpose(0, 2, 1, 3)
         queries = self.rope(queries, offset=offset)
 
+        window_size = (
+            self.config.sliding_window
+            if (self.is_sliding and isinstance(mask, str) and mask == "causal")
+            else None
+        )
         output = scaled_dot_product_attention(
-            queries, keys, values, cache=cache, scale=self.scale, mask=mask
+            queries,
+            keys,
+            values,
+            cache=cache,
+            scale=self.scale,
+            mask=mask,
+            window_size=window_size,
         )
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
 
@@ -323,8 +372,12 @@ class DecoderLayer(nn.Module):
         h, shared_kv, offset = self.self_attn(
             h, mask, cache, shared_kv=shared_kv, offset=offset
         )
-        h = self.post_attention_layernorm(h)
-        h = residual + h
+        h = _post_norm_residual(
+            residual,
+            h,
+            self.post_attention_layernorm.weight,
+            self.post_attention_layernorm.eps,
+        )
 
         residual = h
 
@@ -343,23 +396,52 @@ class DecoderLayer(nn.Module):
             h = self.pre_feedforward_layernorm(h)
             h = self.mlp(h)
 
-        h = self.post_feedforward_layernorm(h)
-        h = residual + h
-
-        # Per-layer input gating
-        if (
+        has_pli = (
             self.per_layer_input_gate is not None
             and self.per_layer_projection is not None
             and self.post_per_layer_input_norm is not None
             and per_layer_input is not None
-        ):
+        )
+        if not has_pli and self.layer_scalar is not None:
+            return (
+                _post_norm_residual_scale(
+                    residual,
+                    h,
+                    self.post_feedforward_layernorm.weight,
+                    self.post_feedforward_layernorm.eps,
+                    self.layer_scalar,
+                ),
+                shared_kv,
+                offset,
+            )
+
+        h = _post_norm_residual(
+            residual,
+            h,
+            self.post_feedforward_layernorm.weight,
+            self.post_feedforward_layernorm.eps,
+        )
+
+        # Per-layer input gating
+        if has_pli:
             residual = h
-            gate = self.per_layer_input_gate(h)
-            gate = nn.gelu_approx(gate)
-            gate = mx.multiply(gate, per_layer_input)
+            gate = geglu(self.per_layer_input_gate(h), per_layer_input)
             gate = self.per_layer_projection(gate)
-            gate = self.post_per_layer_input_norm(gate)
-            h = residual + gate
+            if self.layer_scalar is not None:
+                h = _post_norm_residual_scale(
+                    residual,
+                    gate,
+                    self.post_per_layer_input_norm.weight,
+                    self.post_per_layer_input_norm.eps,
+                    self.layer_scalar,
+                )
+                return h, shared_kv, offset
+            h = _post_norm_residual(
+                residual,
+                gate,
+                self.post_per_layer_input_norm.weight,
+                self.post_per_layer_input_norm.eps,
+            )
 
         if self.layer_scalar is not None:
             h = h * self.layer_scalar
@@ -518,14 +600,33 @@ class Gemma4TextModel(nn.Module):
                         h, c, return_array=return_array
                     )
                 elif l.layer_type == "sliding_attention":
-                    return_array = (
-                        h.shape[1] > 1
-                        and c is not None
-                        and int(mx.max(mx.array(c.offset)).item()) > 0
-                    ) or use_bidirectional_vision or h.shape[1] > self.window_size
-                    mask["sliding_attention"] = create_attention_mask(
-                        h, c, window_size=self.window_size, return_array=return_array
-                    )
+                    if (
+                        not use_bidirectional_vision
+                        and h.shape[1] > 1
+                        and (
+                            c is None
+                            or (
+                                isinstance(c, (KVCache, RotatingKVCache))
+                                and getattr(c, "keep", 0) == 0
+                            )
+                        )
+                    ):
+                        # Multi-token temporal caches apply the sliding window
+                        # natively in SDPA without materializing an [1,1,L,L] mask.
+                        mask["sliding_attention"] = "causal"
+                    else:
+                        return_array = (
+                            (
+                                h.shape[1] > 1
+                                and c is not None
+                                and int(mx.max(mx.array(c.offset)).item()) > 0
+                            )
+                            or use_bidirectional_vision
+                            or h.shape[1] > self.window_size
+                        )
+                        mask["sliding_attention"] = create_attention_mask(
+                            h, c, window_size=self.window_size, return_array=return_array
+                        )
                 if (
                     use_bidirectional_vision
                     and isinstance(mask[l.layer_type], str)

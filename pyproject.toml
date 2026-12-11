@@ -56,7 +56,7 @@ keywords = [
 
 [project.urls]
 Homepage = "https://medmlx.org"
-Documentation = "https://github.com/MedMLX/med-vlm-mlx/blob/v0.5.0/README.md"
+Documentation = "https://github.com/MedMLX/med-vlm-mlx/blob/v0.5.1/README.md"
 Repository = "https://github.com/MedMLX/med-vlm-mlx"
 Issues = "https://github.com/MedMLX/med-vlm-mlx/issues"
 Weights = "https://huggingface.co/mlx-community/medgemma-1.5-4b-it-4bit"

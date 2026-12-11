@@ -697,6 +697,9 @@ class LanguageModel(nn.Module):
             prompt_key_validity=prompt_key_validity,
             prompt_image_blocks=prompt_image_blocks,
         )
+        logits_to_keep = kwargs.get("logits_to_keep")
+        if isinstance(logits_to_keep, int) and 0 < logits_to_keep < out.shape[1]:
+            out = out[:, -logits_to_keep:, :]
         out = self.lm_head(out)
         return LanguageModelOutput(logits=out)
 

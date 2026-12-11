@@ -443,8 +443,9 @@ def load_model(
         native_config = gemma4.ModelConfig.from_dict(config)
         native_config.text_config = gemma4.TextConfig.from_dict(_config_object(config["text_config"], "text_config"))
         native_config.vision_config = gemma4.VisionConfig.from_dict(_config_object(config["vision_config"], "vision_config"))
-        if config.get("audio_config") is not None:
-            native_config.audio_config = gemma4.AudioConfig.from_dict(_config_object(config["audio_config"], "audio_config"))
+        # Gemma4Processor only accepts text and images; skip the ~618 MB audio
+        # encoder so MedGemma 2 E4B does not retain unused weights in unified RAM.
+        native_config.audio_config = None
         model = gemma4.Model(apply_generation_config_defaults(native_config, config))
     else:
         model = GemmaModel(apply_generation_config_defaults(GemmaConfig.from_dict(config), config))
@@ -513,6 +514,7 @@ def load_model(
         _drop_modules_without_weights(model, weights, declared_keys)
 
     model.load_weights(list(weights.items()), strict=strict)
+    del weights
 
     if not lazy:
         evaluate(model.parameters())

@@ -1,3 +1,4 @@
+from functools import partial
 from typing import Optional
 
 import mlx.core as mx
@@ -6,6 +7,30 @@ import numpy as np
 
 from _medgemma_gemma4.rope import rotate_half as _rotate_half
 from _medgemma_gemma4.config import VisionConfig
+
+
+@partial(mx.compile, shapeless=True)
+def _vision_rms_norm(x: mx.array, weight: mx.array, eps: float) -> mx.array:
+    x_float = x.astype(mx.float32)
+    var = mx.mean(x_float * x_float, axis=-1, keepdims=True)
+    return (x_float * mx.rsqrt(var + eps) * weight.astype(mx.float32)).astype(x.dtype)
+
+
+@partial(mx.compile, shapeless=True)
+def _vision_rms_norm_no_scale(x: mx.array, eps: float) -> mx.array:
+    x_float = x.astype(mx.float32)
+    var = mx.mean(x_float * x_float, axis=-1, keepdims=True)
+    return (x_float * mx.rsqrt(var + eps)).astype(x.dtype)
+
+
+@partial(mx.compile, shapeless=True)
+def _vision_geglu(gate: mx.array, up: mx.array) -> mx.array:
+    return nn.gelu_approx(gate) * up
+
+
+@mx.compile
+def _apply_rope_part(x_part: mx.array, cos_d: mx.array, sin_d: mx.array) -> mx.array:
+    return x_part * cos_d + _rotate_half(x_part) * sin_d
 
 
 class ClippableLinear(nn.Module):
@@ -59,11 +84,7 @@ class VisionRMSNorm(nn.Module):
         self.weight = mx.ones((dim,))
 
     def __call__(self, x: mx.array) -> mx.array:
-        x_float = x.astype(mx.float32)
-        var = mx.mean(x_float**2, axis=-1, keepdims=True)
-        normed = x_float * mx.rsqrt(var + self.eps)
-        result = normed * self.weight.astype(mx.float32)
-        return result.astype(x.dtype)
+        return _vision_rms_norm(x, self.weight, self.eps)
 
 
 class VisionRMSNormNoScale(nn.Module):
@@ -77,9 +98,7 @@ class VisionRMSNormNoScale(nn.Module):
         self.eps = eps
 
     def __call__(self, x: mx.array) -> mx.array:
-        x_float = x.astype(mx.float32)
-        var = mx.mean(x_float**2, axis=-1, keepdims=True)
-        return (x_float * mx.rsqrt(var + self.eps)).astype(x.dtype)
+        return _vision_rms_norm_no_scale(x, self.eps)
 
 
 class RMSNorm(nn.Module):
@@ -94,7 +113,51 @@ class RMSNorm(nn.Module):
         return mx.fast.rms_norm(x, self.weight, self.eps)
 
 
-def apply_multidimensional_rope(inputs, positions, base_frequency=100.0):
+def precompute_multidimensional_rope(
+    positions: mx.array, head_dim: int, base_frequency: float, dtype: mx.Dtype
+):
+    """Precompute per-dimension ``(cos, sin)`` tables once per vision forward pass."""
+    if positions.ndim == 2:
+        half = head_dim // 2
+        freq_exponents = (2.0 / head_dim) * mx.arange(0, half).astype(mx.float32)
+        timescale = mx.power(base_frequency, freq_exponents)
+        sinusoid_inp = positions[..., None].astype(mx.float32) / timescale
+        cos_val = mx.cos(sinusoid_inp)
+        sin_val = mx.sin(sinusoid_inp)
+        cos_val = mx.expand_dims(
+            mx.concatenate([cos_val, cos_val], axis=-1).astype(dtype), axis=2
+        )
+        sin_val = mx.expand_dims(
+            mx.concatenate([sin_val, sin_val], axis=-1).astype(dtype), axis=2
+        )
+        return ((cos_val, sin_val),)
+
+    ndim = positions.shape[-1]
+    channels_per_dim = 2 * (head_dim // (2 * ndim))
+    half_per_dim = channels_per_dim // 2
+    freq_exponents = (2.0 / channels_per_dim) * mx.arange(0, half_per_dim).astype(
+        mx.float32
+    )
+    timescale = mx.power(base_frequency, freq_exponents)
+    pos_f = positions.astype(mx.float32)
+    parts = []
+    for d in range(ndim):
+        sinusoid_inp = pos_f[..., d : d + 1] / timescale
+        cos_d = mx.cos(sinusoid_inp)
+        sin_d = mx.sin(sinusoid_inp)
+        cos_d = mx.expand_dims(
+            mx.concatenate([cos_d, cos_d], axis=-1).astype(dtype), axis=2
+        )
+        sin_d = mx.expand_dims(
+            mx.concatenate([sin_d, sin_d], axis=-1).astype(dtype), axis=2
+        )
+        parts.append((cos_d, sin_d))
+    return tuple(parts)
+
+
+def apply_multidimensional_rope(
+    inputs, positions, base_frequency=100.0, rope_cos_sin=None
+):
     """Apply multidimensional RoPE matching PT's apply_multidimensional_rope.
 
     Splits the head dimension into ndim parts and applies rotate_half
@@ -104,51 +167,25 @@ def apply_multidimensional_rope(inputs, positions, base_frequency=100.0):
     inputs: [B, L, N, H], positions: [B, L, 2] or [B, L].
     """
     head_dim = inputs.shape[-1]
+    if rope_cos_sin is None:
+        rope_cos_sin = precompute_multidimensional_rope(
+            positions, head_dim, base_frequency, inputs.dtype
+        )
 
     if positions.ndim == 2:
-        # 1D fallback - standard rotary embedding
-        half = head_dim // 2
-        freq_exponents = (2.0 / head_dim) * mx.arange(0, half).astype(mx.float32)
-        timescale = mx.power(base_frequency, freq_exponents)
-        sinusoid_inp = positions[..., None].astype(mx.float32) / timescale
-        cos_val = mx.cos(sinusoid_inp)
-        sin_val = mx.sin(sinusoid_inp)
-        cos_val = mx.concatenate([cos_val, cos_val], axis=-1).astype(inputs.dtype)
-        sin_val = mx.concatenate([sin_val, sin_val], axis=-1).astype(inputs.dtype)
-        cos_val = mx.expand_dims(cos_val, axis=2)
-        sin_val = mx.expand_dims(sin_val, axis=2)
-        return inputs * cos_val + _rotate_half(inputs) * sin_val
+        cos_val, sin_val = rope_cos_sin[0]
+        return _apply_rope_part(inputs, cos_val, sin_val)
 
     ndim = positions.shape[-1]
-    channels_per_dim = 2 * (head_dim // (2 * ndim))  # 32 for 2D with head_dim=64
-    half_per_dim = channels_per_dim // 2  # 16
-
-    # Split input into per-dimension parts, apply RoPE independently, concatenate
-    result_parts = []
-    for d in range(ndim):
-        # Extract this dimension's slice of the head
-        x_part = inputs[..., d * channels_per_dim : (d + 1) * channels_per_dim]
-
-        # Compute frequencies for this dimension
-        freq_exponents = (2.0 / channels_per_dim) * mx.arange(0, half_per_dim).astype(
-            mx.float32
+    channels_per_dim = 2 * (head_dim // (2 * ndim))
+    result_parts = [
+        _apply_rope_part(
+            inputs[..., d * channels_per_dim : (d + 1) * channels_per_dim],
+            rope_cos_sin[d][0],
+            rope_cos_sin[d][1],
         )
-        timescale = mx.power(base_frequency, freq_exponents)
-        sinusoid_inp = (
-            positions[..., d : d + 1].astype(mx.float32) / timescale
-        )  # [B, L, half_per_dim]
-        cos_d = mx.cos(sinusoid_inp)
-        sin_d = mx.sin(sinusoid_inp)
-        # Duplicate: [B, L, half] -> [B, L, channels_per_dim]
-        cos_d = mx.concatenate([cos_d, cos_d], axis=-1).astype(inputs.dtype)
-        sin_d = mx.concatenate([sin_d, sin_d], axis=-1).astype(inputs.dtype)
-        cos_d = mx.expand_dims(cos_d, axis=2)  # [B, L, 1, channels_per_dim]
-        sin_d = mx.expand_dims(sin_d, axis=2)
-
-        # Apply rotate_half WITHIN this dimension's partition only
-        y_part = x_part * cos_d + _rotate_half(x_part) * sin_d
-        result_parts.append(y_part)
-
+        for d in range(ndim)
+    ]
     return mx.concatenate(result_parts, axis=-1)
 
 
@@ -192,7 +229,11 @@ class VisionAttention(nn.Module):
         self._v_norm = VisionRMSNormNoScale()
 
     def __call__(
-        self, x: mx.array, positions: mx.array, mask: Optional[mx.array] = None
+        self,
+        x: mx.array,
+        positions: mx.array,
+        mask: Optional[mx.array] = None,
+        rope_cos_sin=None,
     ) -> mx.array:
         B, L, _ = x.shape
 
@@ -205,8 +246,12 @@ class VisionAttention(nn.Module):
         v = self._v_norm(v)
 
         # Apply 2D RoPE
-        q = apply_multidimensional_rope(q, positions, self.rope_base_frequency)
-        k = apply_multidimensional_rope(k, positions, self.rope_base_frequency)
+        q = apply_multidimensional_rope(
+            q, positions, self.rope_base_frequency, rope_cos_sin=rope_cos_sin
+        )
+        k = apply_multidimensional_rope(
+            k, positions, self.rope_base_frequency, rope_cos_sin=rope_cos_sin
+        )
 
         # Transpose to [B, H, L, D] for SDPA
         q = q.transpose(0, 2, 1, 3)
@@ -240,7 +285,7 @@ class VisionMLP(nn.Module):
         )
 
     def __call__(self, x: mx.array) -> mx.array:
-        return self.down_proj(nn.gelu_approx(self.gate_proj(x)) * self.up_proj(x))
+        return self.down_proj(_vision_geglu(self.gate_proj(x), self.up_proj(x)))
 
 
 class VisionTransformerBlock(nn.Module):
@@ -260,10 +305,16 @@ class VisionTransformerBlock(nn.Module):
         )
 
     def __call__(
-        self, x: mx.array, positions: mx.array, mask: Optional[mx.array] = None
+        self,
+        x: mx.array,
+        positions: mx.array,
+        mask: Optional[mx.array] = None,
+        rope_cos_sin=None,
     ) -> mx.array:
         normed = self.input_layernorm(x)
-        attn_out = self.self_attn(normed, positions, mask)
+        attn_out = self.self_attn(
+            normed, positions, mask, rope_cos_sin=rope_cos_sin
+        )
         attn_out = self.post_attention_layernorm(attn_out)
         h = x + attn_out
 
@@ -287,16 +338,19 @@ class VisionPatchEmbedder(nn.Module):
         )
 
     def _position_embeddings(
-        self, patch_positions: mx.array, padding_positions: mx.array
+        self, patch_positions: mx.array, padding_positions: Optional[mx.array]
     ) -> mx.array:
-        oh = one_hot(patch_positions, self.position_embedding_size)
-        # [B, num_patches, 2, pos_size] -> [B, 2, num_patches, pos_size]
-        oh = oh.transpose(0, 2, 1, 3).astype(self.position_embedding_table.dtype)
-        position_embeddings = oh @ self.position_embedding_table
-        position_embeddings = position_embeddings.sum(axis=1)
-        position_embeddings = mx.where(
-            mx.expand_dims(padding_positions, -1), 0.0, position_embeddings
+        pos = mx.clip(patch_positions, 0, self.position_embedding_size - 1)
+        position_embeddings = (
+            self.position_embedding_table[0][pos[..., 0]]
+            + self.position_embedding_table[1][pos[..., 1]]
         )
+        if padding_positions is not None:
+            position_embeddings = mx.where(
+                mx.expand_dims(padding_positions, -1),
+                mx.zeros((), dtype=position_embeddings.dtype),
+                position_embeddings,
+            )
         return position_embeddings
 
     def _patchify(self, pixel_values: mx.array) -> mx.array:
@@ -332,7 +386,7 @@ class VisionPatchEmbedder(nn.Module):
         self,
         pixel_values: mx.array,
         patch_positions: mx.array,
-        padding_positions: mx.array,
+        padding_positions: Optional[mx.array],
     ) -> mx.array:
         hidden_states = self._patchify(pixel_values)
         position_embeddings = self._position_embeddings(
@@ -391,10 +445,16 @@ class VisionTransformerModel(nn.Module):
         ]
 
     def __call__(
-        self, hidden_states: mx.array, positions: mx.array, mask: mx.array
+        self,
+        hidden_states: mx.array,
+        positions: mx.array,
+        mask: Optional[mx.array],
+        rope_cos_sin=None,
     ) -> mx.array:
         for layer in self.layers:
-            hidden_states = layer(hidden_states, positions, mask)
+            hidden_states = layer(
+                hidden_states, positions, mask, rope_cos_sin=rope_cos_sin
+            )
         return hidden_states
 
 
@@ -475,6 +535,7 @@ class VisionModel(nn.Module):
         pool_sq = self.pooling_kernel_size**2
         output_length = self.default_output_length
 
+        unpadded_grid_shape = None
         if pixel_position_ids is not None:
             if not isinstance(pixel_position_ids, mx.array):
                 pixel_position_ids = mx.array(pixel_position_ids)
@@ -496,9 +557,21 @@ class VisionModel(nn.Module):
             inputs_embeds = self.patch_embedder.embed_patches(
                 pixel_values, patch_positions, padding_positions
             )
+            # Bidirectional attention mask [B, 1, L, L] for SDPA. Use -1e4 not
+            # -inf: padded query rows would otherwise be all-masked and the
+            # softmax backward yields NaN (forward is fine, gradients aren't).
+            valid_mask = ~padding_positions
+            attn_mask = mx.expand_dims(valid_mask, 1) * mx.expand_dims(valid_mask, 2)
+            mask_fill = mx.array(-1e4, dtype=inputs_embeds.dtype)
+            attn_mask = mx.where(
+                attn_mask, mx.array(0.0, dtype=inputs_embeds.dtype), mask_fill
+            )
+            attn_mask = mx.expand_dims(attn_mask, 1)
         else:
             B, C, H, W = pixel_values.shape
-            num_real = (H // self.patch_size) * (W // self.patch_size)
+            pH = H // self.patch_size
+            pW = W // self.patch_size
+            num_real = pH * pW
             output_length = num_real // pool_sq
             positions, padding_mask, _ = self._patch_positions_single(
                 H, W, max_patches=num_real
@@ -506,42 +579,61 @@ class VisionModel(nn.Module):
             # Tile for batch
             patch_positions = mx.array(np.tile(positions[None], (B, 1, 1)))
             padding_positions = mx.array(np.tile(padding_mask[None], (B, 1)))
-
             inputs_embeds = self.patch_embedder(
-                pixel_values, patch_positions, padding_positions
+                pixel_values, patch_positions, None
+            )
+            # Every patch on the resized pixel_values grid is valid, so SDPA needs no mask.
+            attn_mask = None
+            k = self.pooling_kernel_size
+            if pH % k == 0 and pW % k == 0 and output_length == (pH // k) * (pW // k):
+                unpadded_grid_shape = (pH // k, k, pW // k, k)
+
+        rope_cos_sin = None
+        if self.encoder.layers:
+            first_attn = self.encoder.layers[0].self_attn
+            rope_cos_sin = precompute_multidimensional_rope(
+                patch_positions,
+                first_attn.head_dim,
+                first_attn.rope_base_frequency,
+                inputs_embeds.dtype,
             )
 
-        # Bidirectional attention mask [B, 1, L, L] for SDPA. Use -1e4 not
-        # -inf: padded query rows would otherwise be all-masked and the
-        # softmax backward yields NaN (forward is fine, gradients aren't).
-        valid_mask = ~padding_positions
-        attn_mask = mx.expand_dims(valid_mask, 1) * mx.expand_dims(valid_mask, 2)
-        mask_fill = mx.array(-1e4, dtype=inputs_embeds.dtype)
-        attn_mask = mx.where(
-            attn_mask, mx.array(0.0, dtype=inputs_embeds.dtype), mask_fill
-        )
-        attn_mask = mx.expand_dims(attn_mask, 1)
-
-        hidden_states = self.encoder(inputs_embeds, patch_positions, attn_mask)
-
-        pooled, pool_mask = self.pooler(
-            hidden_states,
-            patch_positions,
-            padding_positions,
-            output_length=output_length,
+        hidden_states = self.encoder(
+            inputs_embeds, patch_positions, attn_mask, rope_cos_sin=rope_cos_sin
         )
 
-        if pool_mask.shape[1] == output_length:
-            valid_mask = pool_mask
+        if unpadded_grid_shape is not None:
+            oH, kH, oW, kW = unpadded_grid_shape
+            pooled = (
+                hidden_states.astype(mx.float32)
+                .reshape(B, oH, kH, oW, kW, self.config.hidden_size)
+                .mean(axis=(2, 4))
+                .reshape(B, output_length, self.config.hidden_size)
+                .astype(hidden_states.dtype)
+                * self.pooler.root_hidden_size
+            )
+            hidden_states = pooled.reshape(
+                1, B * output_length, self.config.hidden_size
+            )
         else:
-            valid_mask = ~pool_mask
+            pooled, pool_mask = self.pooler(
+                hidden_states,
+                patch_positions,
+                padding_positions,
+                output_length=output_length,
+            )
 
-        all_real = []
-        for i in range(B):
-            n_valid = int(valid_mask[i].astype(mx.int32).sum().item())
-            all_real.append(pooled[i, :n_valid])
+            if pool_mask.shape[1] == output_length:
+                valid_mask = pool_mask
+            else:
+                valid_mask = ~pool_mask
 
-        hidden_states = mx.concatenate(all_real, axis=0)[None]
+            all_real = []
+            for i in range(B):
+                n_valid = int(valid_mask[i].astype(mx.int32).sum().item())
+                all_real.append(pooled[i, :n_valid])
+
+            hidden_states = mx.concatenate(all_real, axis=0)[None]
 
         if self.config.standardize:
             hidden_states = (hidden_states - self.std_bias) * self.std_scale
