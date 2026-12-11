@@ -1,16 +1,18 @@
 <div align="center">
 
-# med-vlm-mlx
+# MedGemma
 
 Run MedGemma locally on Apple Silicon. Includes Python, CLI and HTTP interfaces.
 
-[![PyPI](https://img.shields.io/pypi/v/med-vlm-mlx)](https://pypi.org/project/med-vlm-mlx/)
-[![Python](https://img.shields.io/pypi/pyversions/med-vlm-mlx)](https://pypi.org/project/med-vlm-mlx/)
+[![PyPI](https://img.shields.io/pypi/v/med-vlm-mlx?color=555555)](https://pypi.org/project/med-vlm-mlx/)
+[![Python](https://img.shields.io/pypi/pyversions/med-vlm-mlx?color=555555)](https://pypi.org/project/med-vlm-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/med-vlm-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-MIT-yellow)](https://github.com/MedMLX/med-vlm-mlx/blob/v0.5.1/LICENSE)
+[![License](https://img.shields.io/badge/License-MIT-555555)](https://github.com/MedMLX/med-vlm-mlx/blob/v0.5.1/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
-[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-MedGemma-yellow)](https://huggingface.co/mlx-community/medgemma-1.5-4b-it-4bit)
+[![Hugging Face](https://img.shields.io/badge/Hugging_Face-MedGemma-555555)](https://huggingface.co/mlx-community/medgemma-1.5-4b-it-4bit)
 [![MedMLX](https://img.shields.io/badge/MedMLX-runtime-A51C30)](https://github.com/MedMLX/medmlx)
+
+[Model guide](https://medmlx.org/models/med-vlm-mlx/) · [Weights](https://huggingface.co/mlx-community/medgemma-1.5-4b-it-4bit) · [Original model](https://huggingface.co/google/medgemma-1.5-4b-it)
 
 <img src="https://raw.githubusercontent.com/MedMLX/med-vlm-mlx/main/docs/example.png" alt="Chest radiograph beside the description MedGemma 1.5 4B generated for it" width="100%">
 
