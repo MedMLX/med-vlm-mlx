@@ -6,10 +6,10 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from mlx_vlm.server.app import app
-from mlx_vlm.server.cli import parse_arguments
-from mlx_vlm.server.schemas import ChatRequest
-from mlx_vlm.utils import load_image
+from med_vlm_mlx.server.app import app
+from med_vlm_mlx.server.cli import parse_arguments
+from med_vlm_mlx.server.schemas import ChatRequest
+from med_vlm_mlx.utils import load_image
 
 
 @pytest.mark.parametrize(

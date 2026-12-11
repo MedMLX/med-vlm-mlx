@@ -20,7 +20,7 @@ from hypothesis import strategies as st
 from mlx.utils import tree_flatten
 from pydantic import ValidationError
 
-from mlx_vlm.contracts import (
+from med_vlm_mlx.contracts import (
     JSONObject,
     NumericArray,
     array_int_list,
@@ -28,29 +28,29 @@ from mlx_vlm.contracts import (
     parse_int,
     save_safetensors,
 )
-from mlx_vlm.generate.ar import generate_step, normalize_resize_shape
-from mlx_vlm.generate.common import GenerationResult, PromptCacheState
-from mlx_vlm.generate.dispatch import stream_generate
-from mlx_vlm.generate.types import StopCriteria
-from mlx_vlm.models.cache import BatchRotatingKVCache, RotatingKVCache
-from mlx_vlm.models.gemma3 import Model as GemmaModel
-from mlx_vlm.models.gemma3 import ModelConfig as GemmaConfig
-from mlx_vlm.models.gemma3 import TextConfig, VisionConfig
-from mlx_vlm.models.gemma3.attention import (
+from med_vlm_mlx.generate.ar import generate_step, normalize_resize_shape
+from med_vlm_mlx.generate.common import GenerationResult, PromptCacheState
+from med_vlm_mlx.generate.dispatch import stream_generate
+from med_vlm_mlx.generate.types import StopCriteria
+from med_vlm_mlx.models.cache import BatchRotatingKVCache, RotatingKVCache
+from med_vlm_mlx.models.gemma3 import Model as GemmaModel
+from med_vlm_mlx.models.gemma3 import ModelConfig as GemmaConfig
+from med_vlm_mlx.models.gemma3 import TextConfig, VisionConfig
+from med_vlm_mlx.models.gemma3.attention import (
     cached_attention_mask,
     image_attention_mask,
     image_attention_metadata,
 )
-from mlx_vlm.models.gemma3.language import Attention
-from mlx_vlm.models.gemma3.vision import SigLipVisionModel
-from mlx_vlm.models.protocols import require_generation_model
-from mlx_vlm.sample_utils import apply_min_p, apply_top_p
-from mlx_vlm.server.app import app
-from mlx_vlm.server.cli import parse_arguments
-from mlx_vlm.server.request_normalization import build_gen_args
-from mlx_vlm.server.schemas import ChatRequest
-from mlx_vlm.tokenizer_utils import NaiveStreamingDetokenizer
-from mlx_vlm.utils import (
+from med_vlm_mlx.models.gemma3.language import Attention
+from med_vlm_mlx.models.gemma3.vision import SigLipVisionModel
+from med_vlm_mlx.models.protocols import require_generation_model
+from med_vlm_mlx.sample_utils import apply_min_p, apply_top_p
+from med_vlm_mlx.server.app import app
+from med_vlm_mlx.server.cli import parse_arguments
+from med_vlm_mlx.server.request_normalization import build_gen_args
+from med_vlm_mlx.server.schemas import ChatRequest
+from med_vlm_mlx.tokenizer_utils import NaiveStreamingDetokenizer
+from med_vlm_mlx.utils import (
     StoppingCriteria,
     ThinkingBudgetCriteria,
     load_image,
@@ -724,7 +724,7 @@ def test_gemma3_get_input_embeddings_validates_2d_shape_and_decode_skips_host_sy
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Empty/non-2D input_ids fail fast and Gemma3 decode reuses prompt metadata without evaluate()."""
-    from mlx_vlm.models.gemma3 import language as gemma3_language
+    from med_vlm_mlx.models.gemma3 import language as gemma3_language
 
     model = _tiny_gemma_model()
     with pytest.raises(ValueError, match="nonempty"):

@@ -9,8 +9,11 @@ description = "Run MedGemma locally on Apple Silicon with Python, CLI and HTTP i
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
 dependencies = [
+    "medmlx-core>=0.3.5,<0.4",
     "mlx>=0.32.5,<0.33; platform_system == 'Darwin' and platform_machine == 'arm64'",
     "transformers==5.19.0",
+    "llguidance>=1.7,<2",
+    "jsonschema>=4.26,<5",
     "jinja2>=3.1.6",
     "sentencepiece>=0.2.1",
     "tqdm>=4.66.3",
@@ -53,7 +56,7 @@ keywords = [
 
 [project.urls]
 Homepage = "https://medmlx.org"
-Documentation = "https://github.com/MedMLX/med-vlm-mlx/blob/v0.4.0/README.md"
+Documentation = "https://github.com/MedMLX/med-vlm-mlx/blob/v0.5.0/README.md"
 Repository = "https://github.com/MedMLX/med-vlm-mlx"
 Issues = "https://github.com/MedMLX/med-vlm-mlx/issues"
 Weights = "https://huggingface.co/mlx-community/medgemma-1.5-4b-it-4bit"
@@ -61,20 +64,22 @@ Upstream = "https://github.com/Blaizzy/mlx-vlm"
 MedMLX = "https://github.com/MedMLX/medmlx"
 
 [project.scripts]
-"mlx_vlm.convert" = "mlx_vlm.convert:main"
-"mlx_vlm.generate" = "mlx_vlm.generate:main"
-"mlx_vlm.server" = "mlx_vlm.server:main"
+med-vlm-mlx = "med_vlm_mlx.__main__:main"
+
+[project.entry-points."medmlx.models"]
+medgemma = "med_vlm_mlx.medmlx:MEDGEMMA"
+medgemma-2 = "med_vlm_mlx.medmlx:MEDGEMMA_2"
 
 [tool.setuptools.packages.find]
-where = ["src"]
-include = ["mlx_vlm*"]
-exclude = ["mlx_vlm.tests*"]
+where = ["src", "vendor"]
+include = ["med_vlm_mlx*", "_medgemma_gemma4*"]
+exclude = ["med_vlm_mlx.tests*"]
 
 [tool.setuptools.package-data]
-mlx_vlm = ["py.typed"]
+med_vlm_mlx = ["py.typed"]
 
 [tool.setuptools.dynamic]
-version = {attr = "mlx_vlm.version.__version__"}
+version = {attr = "med_vlm_mlx.version.__version__"}
 
 [project.optional-dependencies]
 medical = ["fsspec==2026.9.0", "torch==2.14.1"]
@@ -93,7 +98,7 @@ constraint-dependencies = ["filelock>=4.2.1",
 ]
 
 [tool.pyright]
-extraPaths = ["src", "tests", "scripts"]
+extraPaths = ["vendor", "src", "tests", "scripts"]
 # Directory coverage also checks newly added first-party modules.
 include = ["src", "scripts", "tests", "typings", "environment"]
 pythonVersion = "3.13"

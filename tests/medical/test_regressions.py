@@ -18,7 +18,7 @@ from PIL import Image
 from transformers.models.gemma3 import modeling_gemma3 as gemma_reference
 from typing_extensions import TypedDict
 
-from mlx_vlm.contracts import (
+from med_vlm_mlx.contracts import (
     CacheComponent,
     FloatArray,
     ImageSource,
@@ -29,7 +29,7 @@ from mlx_vlm.contracts import (
     array_int_list,
     evaluate,
 )
-from mlx_vlm.models.protocols import require_generation_model, require_language_model
+from med_vlm_mlx.models.protocols import require_generation_model, require_language_model
 
 os.environ["MLX_ENABLE_TF32"] = "0"
 
@@ -50,27 +50,27 @@ from transformers.models.gemma3.modeling_gemma3 import (
 )
 from transformers.models.siglip.configuration_siglip import SiglipVisionConfig
 
-from mlx_vlm.generate.ar import (
+from med_vlm_mlx.generate.ar import (
     GenerationBatch,
     PromptProcessingBatch,
     generate_step,
 )
-from mlx_vlm.generate.common import GenerationResult, PromptCacheState
-from mlx_vlm.generate.dispatch import stream_generate
-from mlx_vlm.generate.types import StopCriteria
-from mlx_vlm.models.base import LanguageModelOutput
-from mlx_vlm.models.gemma3 import Model, ModelConfig, TextConfig, VisionConfig
-from mlx_vlm.models.gemma3.attention import (
+from med_vlm_mlx.generate.common import GenerationResult, PromptCacheState
+from med_vlm_mlx.generate.dispatch import stream_generate
+from med_vlm_mlx.generate.types import StopCriteria
+from med_vlm_mlx.models.base import LanguageModelOutput
+from med_vlm_mlx.models.gemma3 import Model, ModelConfig, TextConfig, VisionConfig
+from med_vlm_mlx.models.gemma3.attention import (
     cached_attention_mask,
     image_attention_mask,
     image_attention_metadata,
 )
-from mlx_vlm.models.gemma3.language import Gemma3Model
-from mlx_vlm.models.gemma3.vision import VisionModel
-from mlx_vlm.server.generation import ResponseGenerator
-from mlx_vlm.tokenizer_utils import NaiveStreamingDetokenizer
-from mlx_vlm.utils import StoppingCriteria, ThinkingBudgetCriteria
-from mlx_vlm.vision_cache import VisionFeatureCache
+from med_vlm_mlx.models.gemma3.language import Gemma3Model
+from med_vlm_mlx.models.gemma3.vision import VisionModel
+from med_vlm_mlx.server.generation import ResponseGenerator
+from med_vlm_mlx.tokenizer_utils import NaiveStreamingDetokenizer
+from med_vlm_mlx.utils import StoppingCriteria, ThinkingBudgetCriteria
+from med_vlm_mlx.vision_cache import VisionFeatureCache
 
 
 class _VisionMasks(Protocol):

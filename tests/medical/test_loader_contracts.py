@@ -8,10 +8,10 @@ import mlx.core as mx
 import pytest
 from mlx.utils import tree_flatten
 
-from mlx_vlm.contracts import JSONObject, evaluate, save_safetensors
-from mlx_vlm.models.gemma3 import Model as GemmaModel
-from mlx_vlm.models.gemma3 import ModelConfig as GemmaConfig
-from mlx_vlm.utils import load_model, save_weights
+from med_vlm_mlx.contracts import JSONObject, evaluate, save_safetensors
+from med_vlm_mlx.models.gemma3 import Model as GemmaModel
+from med_vlm_mlx.models.gemma3 import ModelConfig as GemmaConfig
+from med_vlm_mlx.utils import load_model, save_weights
 
 
 def _checkpoint_config() -> JSONObject:

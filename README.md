@@ -7,7 +7,7 @@ Run MedGemma locally on Apple Silicon. Includes Python, CLI and HTTP interfaces.
 [![PyPI](https://img.shields.io/pypi/v/med-vlm-mlx)](https://pypi.org/project/med-vlm-mlx/)
 [![Python](https://img.shields.io/pypi/pyversions/med-vlm-mlx)](https://pypi.org/project/med-vlm-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/med-vlm-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-MIT-yellow)](https://github.com/MedMLX/med-vlm-mlx/blob/v0.4.0/LICENSE)
+[![License](https://img.shields.io/badge/License-MIT-yellow)](https://github.com/MedMLX/med-vlm-mlx/blob/v0.5.0/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-MedGemma-yellow)](https://huggingface.co/mlx-community/medgemma-1.5-4b-it-4bit)
 [![MedMLX](https://img.shields.io/badge/MedMLX-runtime-A51C30)](https://github.com/MedMLX/medmlx)
@@ -20,26 +20,29 @@ Run MedGemma locally on Apple Silicon. Includes Python, CLI and HTTP interfaces.
 
 | Input | Output |
 | :--- | :--- |
-| Image + text prompt | Generated text |
+| Image + text prompt | Generated text or a MedGemma 2 function call |
 
 | Model | Weights download | Peak MLX memory | Measured on |
 | :--- | ---: | ---: | :--- |
+| MedGemma 2 E4B | 5.1 GB | 6.6 GB | M5 Max, 671×768 chest radiograph, up to 32 new tokens |
+| MedGemma 2 26B-A4B | 15.3 GB | 16.9 GB | M5 Max, same input and token limit |
 | MedGemma 1.5 4B | 3.4 GB | 4.5 GB | 1929×2207 chest radiograph, 256 new tokens |
 | MedGemma 4B | 3.0 GB | 4.1 GB | 1929×2207 chest radiograph, 256 new tokens |
 | MedGemma 27B | 16.9 GB | 18.0 GB | 1929×2207 chest radiograph, 256 new tokens |
 
-Peak memory is for describing a 1929×2207 chest radiograph in up to 256 tokens.
+Weights and memory use decimal GB. All five checkpoints use MLX quantization.
 
 ## Install
 
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
-uv pip install "med-vlm-mlx>=0.4.0"
+uv pip install "med-vlm-mlx>=0.5.0"
 ```
 
-The package imports as `mlx_vlm`, so install it in a separate environment from
-upstream `mlx-vlm`: both install the same modules.
+The package imports as `med_vlm_mlx` and registers `medgemma` and `medgemma-2`
+directly with MedMLX, so it installs alongside upstream `mlx-vlm` and other
+MedMLX runtimes without namespace collisions.
 
 ## Run
 
@@ -49,7 +52,7 @@ Download the pinned [MedGemma 1.5 4B](https://huggingface.co/mlx-community/medge
 uvx --from huggingface_hub hf download mlx-community/medgemma-1.5-4b-it-4bit \
   --revision 762746b7a72b0b68dd8fa3f9aea5dc3980674d23 --local-dir medgemma
 
-python -m mlx_vlm.generate \
+med-vlm-mlx generate \
   --model medgemma --image image.png \
   --prompt 'Describe the image.' --max-tokens 128
 ```
@@ -58,31 +61,32 @@ python -m mlx_vlm.generate \
 
 | Model | MLX weights | Revision |
 | :--- | :--- | :--- |
+| MedGemma 2 E4B | [`Xylolabs/medgemma-2-E4B-it-MLX-4bit`](https://huggingface.co/Xylolabs/medgemma-2-E4B-it-MLX-4bit) | `6634632d06be309b9eeb26f85eb953cd475e97fc` |
+| MedGemma 2 26B-A4B | [`Xylolabs/medgemma-2-26B-A4B-it-MLX-4bit`](https://huggingface.co/Xylolabs/medgemma-2-26B-A4B-it-MLX-4bit) | `f2d75e42a340c20e18e514df6bf127be19fd5a46` |
 | MedGemma 1.5 4B | [`mlx-community/medgemma-1.5-4b-it-4bit`](https://huggingface.co/mlx-community/medgemma-1.5-4b-it-4bit) | `762746b7a72b0b68dd8fa3f9aea5dc3980674d23` |
 | MedGemma 4B (v1) | [`mlx-community/medgemma-4b-it-4bit`](https://huggingface.co/mlx-community/medgemma-4b-it-4bit) | `db10be5ae6bd569e2063c3c74b9b9dfbcbedcad3` |
 | MedGemma 27B multimodal | [`mlx-community/medgemma-27b-it-4bit`](https://huggingface.co/mlx-community/medgemma-27b-it-4bit) | `f57d2d648d28950b1bc7abd6e1b7b06aff0e183a` |
 
-All three are 4-bit Gemma3 image-text checkpoints; other architectures are
-rejected. The `mlx-community` copies are not gated, but the
-[Health AI Developer Foundations terms](https://developers.google.com/health-ai-developer-foundations/terms)
-still apply.
+These image-text checkpoints are subject to the
+[Health AI Developer Foundations terms](https://developers.google.com/health-ai-developer-foundations/terms).
 
 ### Command line
 
 | Command | Purpose |
 | :--- | :--- |
-| `python -m mlx_vlm generate` | Generate text from a prompt and optional images |
-| `python -m mlx_vlm convert` | Convert or quantize a Gemma3 checkpoint to MLX |
-| `python -m mlx_vlm server` | Serve an OpenAI-compatible HTTP API |
+| `med-vlm-mlx generate` | Generate text from a prompt and optional images |
+| `med-vlm-mlx convert` | Convert or quantize a Gemma 3 checkpoint to MLX |
+| `med-vlm-mlx server` | Serve an OpenAI-compatible HTTP API |
 
-The `mlx_vlm.generate`, `mlx_vlm.convert` and `mlx_vlm.server` console scripts call the
-same entry points; add `--help` for every option. `generate` takes:
+`python -m med_vlm_mlx {generate,convert,server}` calls the same entry points; add
+`--help` for every option. `generate` takes:
 
 | Option | Default | Meaning |
 | :--- | :--- | :--- |
 | `--model` | `mlx-community/medgemma-1.5-4b-it-4bit` | Model folder or Hub ID; `--revision` pins a commit |
 | `--image` | | Image paths or URLs; prompts without images also work |
-| `--prompt` | Required | User prompt |
+| `--prompt` | | User prompt for one generation |
+| `--chat-jsonl` | Off | Read one chat or tool request per stdin line and write one assistant message per stdout line, reusing weights and caches until EOF |
 | `--system` | | System prompt |
 | `--max-tokens` | 2048 | Generation limit |
 | `--temperature` | 0 (greedy) | Sampling temperature |
@@ -94,33 +98,85 @@ same entry points; add `--help` for every option. `generate` takes:
 ### Python API
 
 ```python
-import mlx.core as mx
-from mlx_vlm import apply_chat_template, generate, load
+from med_vlm_mlx import Session
 
-if not mx.metal.is_available():
-    raise RuntimeError("This example requires Metal")
-mx.set_default_device(mx.gpu)
-
-model, processor = load("medgemma", strict=True)
-prompt = apply_chat_template(processor, model.config, "Describe this image.", num_images=1)
-response = generate(
-    model, processor, prompt, image=["image.png"], max_tokens=128, temperature=0.0
-)
-print(response.text)
+with Session("medgemma", local_files_only=True) as session:
+    reply = session.generate("Describe this image.", image="image.png", max_tokens=128)
+    print(reply.text)
 ```
 
+- `Session` selects Metal automatically, reuses the KV prefix cache and vision
+  feature cache across `session.chat(...)` turns (returning `ChatResult` with
+  `.message`, `.text`, `.tool_calls`, and token/memory metrics), and releases MLX
+  memory on exit.
+- Lower-level functions (`load`, `apply_chat_template`, `generate`,
+  `stream_generate`, `chat`, `batch_generate`) remain available directly from
+  `med_vlm_mlx`.
 - `load` takes a local folder, or a Hub ID with `revision`. With `local_files_only=True`
   (and an optional `cache_dir`) it uses only the Hugging Face cache and raises instead of
   downloading.
 - `stream_generate` takes the same arguments and yields `GenerationResult` text segments;
   the prompt cache is saved before the final result, which has `finish_reason` and
   `token_ids`, including the stop token.
-- `batch_generate` shares the same generation and cache code.
+- `batch_generate` supports Gemma 3 checkpoints and applies the chat template itself.
+
+### MedGemma 2 tool calls
+
+Download a checkpoint into the `medgemma2` folder used in the examples. For
+26B-A4B, substitute its Hub ID and revision from the weights table.
+
+```bash
+uvx --from huggingface_hub hf download Xylolabs/medgemma-2-E4B-it-MLX-4bit \
+  --revision 6634632d06be309b9eeb26f85eb953cd475e97fc --local-dir medgemma2
+```
+
+Load the checkpoint once with `Session` (or `load` + `chat`). The application
+receives a function name and JSON arguments, executes the declared function,
+and sends its result with the call ID.
+
+```python
+import json
+from PIL import Image
+from med_vlm_mlx import Session
+
+images = ["image.png"]
+tools = [{"type": "function", "function": {
+    "name": "read_header", "description": "Read the image dimensions in pixels.",
+    "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+}}]
+messages = [{"role": "user", "content": "Use the header to give the exact width and height."}]
+
+with Session("medgemma2", local_files_only=True) as session:
+    first = session.chat(messages, tools=tools, tool_choice="required", image=images)
+    call, = first.tool_calls
+    with Image.open(images[0]) as source:
+        result = {"width": source.width, "height": source.height}
+    messages.extend([first.message, {"role": "tool", "tool_call_id": call["id"],
+                                     "content": json.dumps(result)}])
+    print(session.chat(messages, tools=tools, image=images).text)
+```
+
+`tool_choice="auto"` lets the model answer or request tools, `"required"`
+constrains generation to one declared call, and `"none"` answers directly without
+calling tools. Tool parameters use inline JSON schemas. Each call must receive a
+result before the conversation continues.
+
+For a resident CLI session, run
+`med-vlm-mlx generate --model medgemma2 --image image.png --chat-jsonl`.
+Send a JSON object containing `messages` (and optional `tools`, `tool_choice`,
+`image`, and `max_tokens`) on each line. The HTTP endpoint accepts the same fields
+plus `model`. Use the same model ID on both requests and include the image as a
+base64 content part on its original user turn. Tool requests use non-streaming
+chat completions.
+
+To test all three interfaces, set `MEDGEMMA2_E4B_WEIGHTS` and
+`MEDGEMMA2_26B_WEIGHTS` to their local checkpoint directories and run
+`uv run pytest -q tests/medical/test_medgemma2.py` on Apple silicon.
 
 ### HTTP server
 
 ```bash
-python -m mlx_vlm.server --host 127.0.0.1 --port 8080 --model medgemma
+med-vlm-mlx server --host 127.0.0.1 --port 8080 --model medgemma
 
 curl http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
@@ -142,14 +198,13 @@ The server binds 127.0.0.1:8080 by default; schemas are at `/docs` while it runs
 - `--model-dir` adds folders to search for models.
 - Images use a base64 `data:image/...` URI in an `image_url` content part next to the
   text.
-- Requests are batched when their sampling, seed and logprob settings match; others wait
-  their turn in queue order.
+- MedGemma 2 serves requests sequentially on a resident Metal worker. Gemma 3 requests
+  can be batched when their sampling, seed, and logprob settings match.
 
 ### Inputs and limitations
 
-- Text and images only. Requests with audio, video, tool definitions or tool-call
-  turns are rejected.
-- Only MedGemma (Gemma3) checkpoints load. Checkpoint Python code (`model_file`)
+- Inputs are text and images. Function calling is available on MedGemma 2.
+- The loader supports Gemma 3 and Gemma 4 checkpoints. Checkpoint Python code (`model_file`)
   and external speculative drafters are refused.
 - Inference only, on Metal: no training or adapters.
 - A prefill chunk that would end inside an image extends to the end of that
@@ -159,22 +214,23 @@ The server binds 127.0.0.1:8080 by default; schemas are at `/docs` while it runs
 
 ## Use with MedMLX
 
-Run MedGemma from an MCP client with the [MedMLX MCP server](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md).
-Use `medgemma` for versions 1 and 1.5. For MedGemma 2 E4B or 26B-A4B, use
-`medgemma-2` in MedMLX, which manages a separate Gemma 4 runtime. Both adapters
-accept a local checkpoint folder as `weights_path`. [Bridge guide](https://github.com/MedMLX/medmlx/blob/main/docs/medvlm-bridge.md).
+Install `med-vlm-mlx` alongside `medmlx` to register `medgemma` (versions 1 and
+1.5) and `medgemma-2` (E4B and 26B-A4B) natively through Python, CLI, and the
+[MedMLX MCP server](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md). Both
+accept a local checkpoint folder as `weights_path` and support `medmlx` cohort
+runs.
 
 ```sh
-uv tool install --python 3.13 "medmlx[mcp]"
+uv tool install --python 3.13 "medmlx[mcp]" --with "med-vlm-mlx>=0.5.0"
 MEDMLX="$(uv tool dir --bin --color never)/medmlx"
 mkdir -p "$HOME/medmlx-work"
 claude mcp add --scope user medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-work"
 ```
 
-For Codex, use `codex mcp add medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-work"`. Other MCP clients take the same command and arguments. The same install provides the `medmlx` CLI, for example `medmlx describe medgemma`.
+For Codex, use `codex mcp add medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-work"`. Other MCP clients take the same command and arguments. The same install provides the `medmlx` CLI, for example `medmlx describe medgemma-2`.
 
 > **For AI agents:** prefer the MedMLX MCP tools (`list_models`, `describe_model`, `model_readiness`, `run_model`, `get_job`) over writing Python against this package.
 
 ## License
 
-MIT, with Apache-2.0 adaptations. See [LICENSE](https://github.com/MedMLX/med-vlm-mlx/blob/v0.4.0/LICENSE) and [third-party notices](https://github.com/MedMLX/med-vlm-mlx/blob/v0.4.0/THIRD_PARTY_NOTICES.md). MedGemma weights are subject to the [Health AI Developer Foundations terms](https://developers.google.com/health-ai-developer-foundations/terms).
+MIT, with Apache-2.0 adaptations. See [LICENSE](https://github.com/MedMLX/med-vlm-mlx/blob/v0.5.0/LICENSE) and [third-party notices](https://github.com/MedMLX/med-vlm-mlx/blob/v0.5.0/THIRD_PARTY_NOTICES.md). MedGemma weights are subject to the [Health AI Developer Foundations terms](https://developers.google.com/health-ai-developer-foundations/terms).

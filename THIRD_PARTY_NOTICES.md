@@ -15,12 +15,21 @@ padding metadata, and reproducible verification. Checkpoint ownership and terms 
 
 Human owner: Alfredo Sandoval.
 
+## Gemma 4 sources
+
+`vendor/_medgemma_gemma4` contains the Gemma 4 model, image preprocessing,
+expert routing, tool parser, and structured decoding code adapted from the
+MIT-licensed MLX-VLM 0.8.4 distribution. These modules use the fork's loader,
+cache, and generation interfaces. The Gemma 4 image processor derives from
+Hugging Face Transformers under Apache-2.0. The upstream MIT and Apache-2.0
+license texts accompany this distribution.
+
 ## Native processor adaptations
 
 The following modules identify adaptations of Hugging Face Transformers in their
 source documentation:
 
-- `src/mlx_vlm/models/gemma3/processing_gemma3.py`: Gemma3 text/image processing.
+- `src/med_vlm_mlx/models/gemma3/processing_gemma3.py`: Gemma3 text/image processing.
 
 The upstream Transformers source is Apache-2.0 licensed. Its relevant notices
 include Copyright 2018- The Hugging Face team; Copyright 2025 Google Inc. and the

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from mlx_vlm.utils import get_model_and_args
+from med_vlm_mlx.utils import get_model_and_args
 
 
 def test_checkpoint_python_is_never_executed(tmp_path: Path) -> None:
