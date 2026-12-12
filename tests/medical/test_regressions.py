@@ -442,6 +442,19 @@ def test_stream_generate_publishes_prompt_cache_before_final_result(
     assert state.cache is None and state.token_ids is None
 
 
+def test_vision_cache_uses_pixel_order_across_array_layouts() -> None:
+    cache = VisionFeatureCache()
+    pixels = np.arange(120, dtype=np.float32).reshape(3, 5, 8)
+    features = mx.ones((4,))
+    view = pixels.transpose(0, 2, 1)
+    cache.put(view, features)
+    assert cache.get(np.ascontiguousarray(view)) is features
+    assert cache.get(mx.transpose(mx.array(pixels), (0, 2, 1))) is features
+    assert cache.get(view[:, ::-1]) is None
+    view[0, 0, 0] = -1
+    assert cache.get(view) is None
+
+
 def test_vision_cache_bounds_bytes_and_revalidates_file_versions(
     tmp_path: Path,
 ) -> None:

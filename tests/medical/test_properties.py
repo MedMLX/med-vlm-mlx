@@ -478,6 +478,20 @@ def test_prop_load_image_redacts_source_from_errors(raw: bytes) -> None:
     assert source not in formatted
 
 
+@pytest.mark.parametrize("orientation", [1, 6])
+def test_load_rgb_image_preserves_orientation_and_ownership(orientation: int) -> None:
+    from PIL import Image
+
+    pixels = np.arange(18, dtype=np.uint8).reshape(2, 3, 3)
+    image = Image.fromarray(pixels)
+    image.getexif()[274] = orientation
+    result = load_image(image)
+    expected = np.rot90(pixels, k=-1) if orientation == 6 else pixels
+    np.testing.assert_array_equal(np.asarray(result, dtype=np.uint8), expected)
+    result.putpixel((0, 0), (255, 255, 255))
+    np.testing.assert_array_equal(np.asarray(image, dtype=np.uint8), pixels)
+
+
 def test_non_loopback_bind_requires_api_key_property_check(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

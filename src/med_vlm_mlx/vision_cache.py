@@ -74,11 +74,13 @@ class VisionFeatureCache:
         if isinstance(image_source, Image.Image):
             rgb = image_source.convert("RGB")
             return ("image", rgb.size, hashlib.sha256(rgb.tobytes()).digest())
+        # SHA-256 consumes a contiguous buffer directly. Preserve C-order bytes
+        # for strided views without copying already contiguous image tensors.
         if isinstance(image_source, mx.array):
-            data = np.asarray(image_source.view(mx.uint8)).tobytes()
+            data = np.ascontiguousarray(image_source.view(mx.uint8), dtype=np.uint8)
             dtype = str(image_source.dtype).removeprefix("mlx.core.")
         elif isinstance(image_source, np.ndarray):
-            data = image_source.tobytes()
+            data = np.ascontiguousarray(image_source)
             dtype = image_source.dtype.name
         else:
             return ("sequence", tuple(self._make_key(img) for img in image_source))

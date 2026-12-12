@@ -934,6 +934,8 @@ def load_image(
         raise ValueError(f"Failed to load image ({type(error).__name__})") from None
 
     image = ImageOps.exif_transpose(image)
+    if image.mode == "RGB":
+        return image
     return image.convert("RGB")
 
 
