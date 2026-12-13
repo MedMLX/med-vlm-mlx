@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from typing import Generator, List, Optional, cast
 
 import mlx.core as mx
+from medmlx_core.timing import measure_stage
 from transformers import PreTrainedTokenizer
 
 from med_vlm_mlx.contracts import (
@@ -59,6 +60,7 @@ from med_vlm_mlx.generate.types import (
 )
 
 
+@measure_stage("preprocessing")
 def prepare_generation_inputs(
     model: GenerationModelLike,
     processor: ProcessorLike | TokenizerLike | PreTrainedTokenizer,

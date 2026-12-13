@@ -21,6 +21,7 @@ from medmlx_core.errors import (
 from medmlx_core.files import PathLike, input_file, output_targets, publish
 from medmlx_core.outputs import RunResult as _RunResult
 from medmlx_core.outputs import artifact
+from medmlx_core.timing import measure_stage
 from medmlx_core.weights import weights_revision
 
 if TYPE_CHECKING:
@@ -150,6 +151,7 @@ def _validate_run_inputs(
     return image, target
 
 
+@measure_stage("loading")
 def _open_session(checkpoint: Path) -> Session:
     try:
         from med_vlm_mlx.session import Session
@@ -177,14 +179,15 @@ def _execute_report(
     target: Path,
 ) -> RunResult:
     try:
-        result = session.generate(
-            prompt,
-            image=image,
-            max_tokens=max_new_tokens,
-            temperature=0.0,
-            prefill_step_size=64,
-            reuse_cache=False,
-        )
+        with measure_stage("inference"):
+            result = session.generate(
+                prompt,
+                image=image,
+                max_tokens=max_new_tokens,
+                temperature=0.0,
+                prefill_step_size=64,
+                reuse_cache=False,
+            )
     except (ValueError, RuntimeError, TypeError) as error:
         raise ModelExecutionError(f"MedGemma generation failed: {error}") from error
     if not result.text.strip():
@@ -199,8 +202,9 @@ def _execute_report(
         "peak_memory_gb": round(result.peak_memory, 3),
         "weights_revision": revision,
     }
-    payload = json.dumps(report, allow_nan=False, indent=2) + "\n"
-    publish({target: lambda partial: partial.write_text(payload, encoding="utf-8")})
+    with measure_stage("writing"):
+        payload = json.dumps(report, allow_nan=False, indent=2) + "\n"
+        publish({target: lambda partial: partial.write_text(payload, encoding="utf-8")})
     artifacts = {"report": artifact(kind="report", coordinate_space="not_applicable")}
     return {
         "outputs": {"report": str(target.resolve())},

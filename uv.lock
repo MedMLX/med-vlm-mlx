@@ -416,7 +416,7 @@ requires-dist = [
     { name = "jinja2", specifier = ">=3.1.6" },
     { name = "jsonschema", specifier = ">=4.26,<5" },
     { name = "llguidance", specifier = ">=1.7,<2" },
-    { name = "medmlx-core", specifier = ">=0.3.5,<0.4" },
+    { name = "medmlx-core", git = "https://github.com/MedMLX/medmlx.git?subdirectory=packages%2Fcore&rev=b74877ed8c49b0afba1fb8ff9886a1dd0138b2e3" },
     { name = "mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = ">=0.32.5,<0.33" },
     { name = "numpy" },
     { name = "pillow", specifier = ">=13,<14" },
@@ -443,17 +443,14 @@ dev = [
 
 [[package]]
 name = "medmlx-core"
-version = "0.3.5"
-source = { registry = "https://pypi.org/simple" }
+version = "0.3.7"
+source = { git = "https://github.com/MedMLX/medmlx.git?subdirectory=packages%2Fcore&rev=b74877ed8c49b0afba1fb8ff9886a1dd0138b2e3#b74877ed8c49b0afba1fb8ff9886a1dd0138b2e3" }
 dependencies = [
     { name = "httpx" },
     { name = "huggingface-hub" },
     { name = "mlx" },
     { name = "numpy" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/41/f1/e11140c9dcfa75fad32782d78db3524908cd4f97add6f15546f4be102640/medmlx_core-0.3.5.tar.gz", hash = "sha256:2ad2f38df7f6284d312e3192110415c7add522dc3318f3178f35f1a974194785", size = 140191, upload-time = "2026-12-08T20:32:46.25Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/b3/7c/1f79238f27518f1e5ef4d723ca678d28380ff6a66514858dbbaca4491ac2/medmlx_core-0.3.5-py3-none-any.whl", hash = "sha256:42f77bb04105a7b71bc083c3626a0811786e44fc1a2567406ef7a90122b95ce6", size = 163083, upload-time = "2026-12-08T20:32:45.2Z" },
+    { name = "packaging" },
 ]
 
 [[package]]

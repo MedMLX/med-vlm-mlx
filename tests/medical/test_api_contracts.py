@@ -11,7 +11,7 @@ from typing import cast
 import mlx.core as mx
 import pytest
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError
-from medmlx_core.outputs import validate_outputs
+from medmlx_core.testing import assert_provider_outputs
 from PIL import Image
 
 from med_vlm_mlx import (
@@ -377,8 +377,7 @@ def test_medmlx_plugin_validates_writes_artifacts_and_supports_cohort(
         )
     assert fake.closed is True
     assert fake.calls == 2
-    paths, artifacts = validate_outputs(first)
-    assert Path(paths["report"]).is_file()
+    paths, artifacts = assert_provider_outputs(first, roles={"report"})
     assert artifacts["report"]["kind"] == "report"
     assert json.loads(Path(paths["report"]).read_text())["text"] == "Report 1: Case 1"
     assert json.loads(Path(second["outputs"]["report"]).read_text())["text"] == "Report 2: Case 2"

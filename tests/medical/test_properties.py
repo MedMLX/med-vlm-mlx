@@ -478,6 +478,17 @@ def test_prop_load_image_redacts_source_from_errors(raw: bytes) -> None:
     assert source not in formatted
 
 
+@pytest.mark.parametrize("mode", ["I;16", "I", "F"])
+def test_load_image_rejects_pixels_wider_than_8_bits(mode: str) -> None:
+    # convert("RGB") would clip these to 0-255 and give the model a white image.
+    from PIL import Image
+
+    ramp = np.linspace(0, 4095, 64 * 64, dtype=np.float64).reshape(64, 64)
+    image = Image.fromarray(ramp.astype(np.uint16)).convert(mode)
+    with pytest.raises(ValueError, match="8-bit"):
+        load_image(image)
+
+
 @pytest.mark.parametrize("orientation", [1, 6])
 def test_load_rgb_image_preserves_orientation_and_ownership(orientation: int) -> None:
     from PIL import Image

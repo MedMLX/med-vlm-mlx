@@ -933,6 +933,13 @@ def load_image(
         # Neither the source nor the underlying exception belongs in API logs.
         raise ValueError(f"Failed to load image ({type(error).__name__})") from None
 
+    # Pillow's RGB conversion clips 16-bit, 32-bit and float pixels to 0-255,
+    # which turns a 16-bit radiograph almost entirely white without an error.
+    if image.mode in ("I", "F") or image.mode.startswith("I;16"):
+        raise ValueError(
+            f"Images must have 8-bit pixels; got Pillow mode {image.mode}. "
+            "Save the image as 8-bit."
+        )
     image = ImageOps.exif_transpose(image)
     if image.mode == "RGB":
         return image
