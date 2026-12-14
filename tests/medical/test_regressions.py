@@ -541,9 +541,9 @@ def test_control_text_matches_transformers(pair: GemmaPair) -> None:
     assert_close(actual, expected)
 
 
-@pytest.mark.parametrize("max_tokens", [-1, 1.5])
+@pytest.mark.parametrize("max_tokens", [-1, True, 1.5])
 def test_generation_rejects_unreachable_token_limits(
-    pair: GemmaPair, max_tokens: int | float
+    pair: GemmaPair, max_tokens: int | bool | float
 ) -> None:
     with pytest.raises(ValueError, match="max_tokens"):
         next(

@@ -18,6 +18,7 @@ from med_vlm_mlx.utils import load_image
         "https://example.com/image.png",
         "http://127.0.0.1:8081/private.png",
         "http://169.254.169.254/latest/meta-data/",
+        "file:///etc/passwd",
         "/tmp/private.png",
     ],
 )
