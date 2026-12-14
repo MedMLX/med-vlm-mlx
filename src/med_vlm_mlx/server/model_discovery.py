@@ -19,11 +19,13 @@ class DiscoveredModel(TypedDict):
 
 MODEL_PATHS_ENV = "MLX_VLM_MODEL_PATHS"
 
+_JSON_OBJECT_ADAPTER = TypeAdapter(JSONObject)
+
 
 def read_json_object(path: Path) -> JSONObject:
     """Read a JSON object, returning an empty mapping when unreadable or invalid."""
     try:
-        value = TypeAdapter(JSONObject).validate_json(
+        value = _JSON_OBJECT_ADAPTER.validate_json(
             path.read_text(encoding="utf-8"), strict=True
         )
     except (OSError, ValueError):

@@ -65,26 +65,6 @@ def apply_per_layer_config(config) -> None:
 
 
 @dataclass
-class AudioConfig(BaseModelConfig):
-    hidden_size: int = 1024
-    num_hidden_layers: int = 12
-    num_attention_heads: int = 8
-    hidden_act: str = "silu"
-    subsampling_conv_channels: tuple = (128, 32)
-    conv_kernel_size: int = 5
-    residual_weight: float = 0.5
-    attention_chunk_size: int = 12
-    attention_context_left: int = 13
-    attention_context_right: int = 0
-    attention_logit_cap: float = 50.0
-    attention_invalid_logits_value: float = -1e9
-    use_clipped_linears: bool = True
-    rms_norm_eps: float = 1e-6
-    gradient_clipping: float = 10000000000.0
-    output_proj_dims: Optional[int] = 1536
-
-
-@dataclass
 class VisionConfig(BaseModelConfig):
     model_type: str = "gemma4_vision"
     hidden_size: int = 768
@@ -186,7 +166,6 @@ class TextConfig(BaseModelConfig):
 class ModelConfig(BaseModelConfig):
     text_config: TextConfig = field(default_factory=TextConfig)
     vision_config: VisionConfig = field(default_factory=VisionConfig)
-    audio_config: Optional[AudioConfig] = None
     model_type: str = "gemma4"
     vocab_size: int = 262144
     ignore_index: int = -100

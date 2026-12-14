@@ -14,7 +14,7 @@ def _find_matching_brace(text, start):
     depth = 0
     i = start
     while i < len(text):
-        if text[i:].startswith(_ESCAPE):
+        if text.startswith(_ESCAPE, i):
             # Skip over escaped string content
             end_idx = text.find(_ESCAPE, i + len(_ESCAPE))
             if end_idx == -1:
@@ -76,7 +76,7 @@ def _split_top_level(text, delimiter=","):
     current_start = 0
     i = 0
     while i < len(text):
-        if text[i:].startswith(_ESCAPE):
+        if text.startswith(_ESCAPE, i):
             end_idx = text.find(_ESCAPE, i + len(_ESCAPE))
             if end_idx == -1:
                 i = len(text)
@@ -122,7 +122,7 @@ def _find_top_level_colon(text):
     """Return the index of the first ':' not inside an escape sequence."""
     i = 0
     while i < len(text):
-        if text[i:].startswith(_ESCAPE):
+        if text.startswith(_ESCAPE, i):
             end_idx = text.find(_ESCAPE, i + len(_ESCAPE))
             if end_idx == -1:
                 return -1

@@ -443,9 +443,8 @@ def load_model(
         native_config = gemma4.ModelConfig.from_dict(config)
         native_config.text_config = gemma4.TextConfig.from_dict(_config_object(config["text_config"], "text_config"))
         native_config.vision_config = gemma4.VisionConfig.from_dict(_config_object(config["vision_config"], "vision_config"))
-        # Gemma4Processor only accepts text and images; skip the ~618 MB audio
-        # encoder so MedGemma 2 E4B does not retain unused weights in unified RAM.
-        native_config.audio_config = None
+        # Gemma4Processor only accepts text and images; Model.sanitize drops
+        # audio weights so MedGemma 2 E4B does not retain unused tensors in RAM.
         model = gemma4.Model(apply_generation_config_defaults(native_config, config))
     else:
         model = GemmaModel(apply_generation_config_defaults(GemmaConfig.from_dict(config), config))
@@ -751,13 +750,14 @@ def create_model_card(
     card.save(Path(path) / "README.md")
 
 
-def upload_to_hub(path: str, upload_repo: str) -> None:
+def upload_to_hub(path: str, upload_repo: str, *, private: bool = True) -> None:
     """
     Uploads the model to Hugging Face hub.
 
     Args:
         path (str): Local path to the model.
         upload_repo (str): Name of the HF repo to upload to.
+        private (bool): Whether to create a private repository if it does not exist.
     """
     from huggingface_hub import HfApi, ModelCard, ModelCardData, logging
 
@@ -800,7 +800,7 @@ def upload_to_hub(path: str, upload_repo: str) -> None:
     card.save(card_path)
 
     api = HfApi()
-    api.create_repo(repo_id=upload_repo, exist_ok=True)
+    api.create_repo(repo_id=upload_repo, exist_ok=True, private=private)
     api.upload_folder(
         folder_path=path,
         repo_id=upload_repo,

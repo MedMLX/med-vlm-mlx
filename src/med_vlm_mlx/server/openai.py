@@ -72,6 +72,8 @@ _make_logprob_content: LogprobFormatter
 _MISSING_INPUT_DETAIL = (
     "Request must include at least one non-empty message content or media input."
 )
+_JSON_OBJECT_ADAPTER = TypeAdapter(JSONObject)
+_STR_ADAPTER = TypeAdapter(str)
 
 
 def _has_non_empty_text(value: JSONValue) -> bool:
@@ -218,22 +220,22 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
             if isinstance(message.content, list):
                 if message.role == "user":
                     for raw_item in message.content:
-                        item = TypeAdapter(JSONObject).validate_python(
+                        item = _JSON_OBJECT_ADAPTER.validate_python(
                             raw_item, strict=True
                         )
                         item_type = item.get("type")
                         if item_type == "input_image":
                             images.append(
-                                TypeAdapter(str).validate_python(
+                                _STR_ADAPTER.validate_python(
                                     item["image_url"], strict=True
                                 )
                             )
                         elif item_type == "image_url":
-                            image_url = TypeAdapter(JSONObject).validate_python(
+                            image_url = _JSON_OBJECT_ADAPTER.validate_python(
                                 item["image_url"], strict=True
                             )
                             images.append(
-                                TypeAdapter(str).validate_python(
+                                _STR_ADAPTER.validate_python(
                                     image_url["url"], strict=True
                                 )
                             )
@@ -518,7 +520,6 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                                 )
 
                                 yield f"data: {chunk_data.model_dump_json()}\n\n"
-                                await asyncio.sleep(0.01)
 
                         tail_reasoning, tail = finish_content_streams(thinking_state)
                         if tail or tail_reasoning:

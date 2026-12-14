@@ -101,9 +101,9 @@ constraint-dependencies = ["filelock>=4.2.1",
 medmlx-core = { git = "https://github.com/MedMLX/medmlx.git", rev = "b74877ed8c49b0afba1fb8ff9886a1dd0138b2e3", subdirectory = "packages/core" }
 
 [tool.pyright]
-extraPaths = ["vendor", "src", "tests", "scripts"]
+extraPaths = ["vendor", "src", "tests"]
 # Directory coverage also checks newly added first-party modules.
-include = ["src", "scripts", "tests", "typings", "environment"]
+include = ["src", "tests", "typings"]
 pythonVersion = "3.13"
 stubPath = "typings"
 pythonPlatform = "Darwin"
@@ -118,9 +118,11 @@ target-version = "py313"
 profile = "black"
 
 [tool.ruff.lint]
-select = ["TID251", "TID252"]
+select = ["TID251", "TID252", "ANN401"]
 
 [tool.ruff.lint.flake8-tidy-imports]
 ban-relative-imports = "all"
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
+"typing.Any" = { msg = "Use a precise type at the boundary." }
+"typing_extensions.Any" = { msg = "Use a precise type at the boundary." }

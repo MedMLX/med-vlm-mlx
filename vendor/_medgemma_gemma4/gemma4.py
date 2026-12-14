@@ -9,7 +9,6 @@ from _medgemma_gemma4.experts import (
     split_expert_projection,
     stack_expert_projection,
 )
-from _medgemma_gemma4.audio import AudioEncoder
 from _medgemma_gemma4.config import ModelConfig
 from _medgemma_gemma4.language import LanguageModel, RMSNormNoScale
 from _medgemma_gemma4.vision import VisionModel
@@ -75,21 +74,6 @@ class Model(nn.Module):
             eps=config.vision_config.rms_norm_eps,
         )
 
-        # Audio
-        if config.audio_config is not None:
-            self.audio_tower = AudioEncoder(config.audio_config)
-            audio_output_dim = (
-                config.audio_config.output_proj_dims or config.audio_config.hidden_size
-            )
-            self.embed_audio = MultimodalEmbedder(
-                embedding_dim=audio_output_dim,
-                text_hidden_size=config.text_config.hidden_size,
-                eps=config.audio_config.rms_norm_eps,
-            )
-        else:
-            self.audio_tower = None
-            self.embed_audio = None
-
     def get_input_embeddings(
         self,
         input_ids: Optional[mx.array] = None,
@@ -97,16 +81,8 @@ class Model(nn.Module):
         image_position_ids: Optional[mx.array] = None,
         pixel_values_videos: Optional[mx.array] = None,
         video_position_ids: Optional[mx.array] = None,
-        audio_features: Optional[mx.array] = None,
-        audio_mask: Optional[mx.array] = None,
-        input_features: Optional[mx.array] = None,
-        input_features_mask: Optional[mx.array] = None,
         **kwargs,
     ):
-        if input_features is not None and audio_features is None:
-            audio_features = input_features
-        if input_features_mask is not None and audio_mask is None:
-            audio_mask = ~input_features_mask.astype(mx.bool_)
         inputs_embeds = self.language_model.model.embed_tokens(input_ids)
         inputs_embeds = inputs_embeds * self.language_model.model.embed_scale
 
@@ -168,23 +144,6 @@ class Model(nn.Module):
             "cached_video_features",
             "_video_key",
         )
-
-        if self.audio_tower is not None and self.embed_audio is not None:
-
-            def _encode_audio(feat):
-                mask = (
-                    audio_mask
-                    if audio_mask is not None
-                    else mx.zeros(feat.shape[:2], dtype=mx.bool_)
-                )
-                enc, _ = self.audio_tower(feat, mask)
-                return self.embed_audio(enc)
-
-            inputs_embeds = _scatter(
-                audio_features,
-                self.config.audio_token_id,
-                _encode_audio,
-            )
 
         return InputEmbeddingsFeatures(
             inputs_embeds=inputs_embeds, per_layer_inputs=per_layer_inputs
@@ -277,11 +236,11 @@ class Model(nn.Module):
             ):
                 if "vision_tower" in k and not use_clipped:
                     continue
-                if "vision_tower" not in k and "audio_tower" not in k:
+                if "vision_tower" not in k:
                     continue
             if "rotary_emb.inv_freq" in k or "rotary_emb" in k:
                 continue
-            if self.audio_tower is None and ("audio_tower" in k or "embed_audio" in k):
+            if "audio_tower" in k or "embed_audio" in k:
                 continue
 
             if k.startswith("model."):
@@ -294,28 +253,6 @@ class Model(nn.Module):
             ):
                 rest = new_key[len("language_model.") :]
                 new_key = "language_model.model." + rest
-
-            # Conv2d: PyTorch [out, in, kH, kW] -> MLX [out, kH, kW, in].
-            # Some converted checkpoints already store the MLX layout.
-            if (
-                "subsample_conv_projection" in new_key
-                and "conv.weight" in new_key
-                and v.ndim == 4
-            ):
-                expected_in = None
-                audio_config = getattr(self.config, "audio_config", None)
-                if audio_config is not None:
-                    if ".layer0." in new_key:
-                        expected_in = 1
-                    elif ".layer1." in new_key:
-                        expected_in = audio_config.subsampling_conv_channels[0]
-                if expected_in is None or v.shape[-1] != expected_in:
-                    v = v.transpose(0, 2, 3, 1)
-            # Conv1d: PyTorch [out, in, kW] -> MLX [out, kW, in].
-            # Converted checkpoints may already use the MLX layout.
-            if "depthwise_conv1d.weight" in new_key and v.ndim == 3:
-                if v.shape[-1] != 1:
-                    v = v.transpose(0, 2, 1)
 
             sanitized[new_key] = v
         return sanitized

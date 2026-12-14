@@ -52,6 +52,9 @@ from med_vlm_mlx.vision_cache import VisionFeatureCache
 
 SERVER_API_KEY_ENV = "MLX_VLM_SERVER_API_KEY"
 
+_JSON_OBJECT_ADAPTER = TypeAdapter(JSONObject)
+_JSON_VALUE_ADAPTER = TypeAdapter(JSONValue)
+
 logger = logging.getLogger("med_vlm_mlx.server")
 
 
@@ -144,7 +147,7 @@ def _server_runtime_snapshot() -> JSONObject:
         else runtime.response_generator.requests.qsize()
     )
 
-    return TypeAdapter(JSONObject).validate_python(
+    return _JSON_OBJECT_ADAPTER.validate_python(
         {
             "loaded_model": default_cache.get("model_path", None),
             "loaded_models": {
@@ -489,7 +492,7 @@ async def health_check(request: Request):
 async def metrics_endpoint(request: Request):
     """Return request metrics with the runtime snapshot under ``server``."""
     _require_management_api_key(request)
-    payload = TypeAdapter(JSONObject).validate_python(
+    payload = _JSON_OBJECT_ADAPTER.validate_python(
         metrics_store().snapshot(), strict=True
     )
     payload["server"] = _server_runtime_snapshot()
@@ -530,7 +533,7 @@ async def update_runtime_settings(request: Request):
     rejected values, the reload kinds and the new fingerprint are returned.
     """
     _require_management_api_key(request)
-    payload = TypeAdapter(JSONValue).validate_python(await request.json(), strict=True)
+    payload = _JSON_VALUE_ADAPTER.validate_python(await request.json(), strict=True)
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="body must be a JSON object")
     op, values = _settings_operation(payload)
