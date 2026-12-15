@@ -388,8 +388,184 @@ def test_medmlx_plugin_validates_writes_artifacts_and_supports_cohort(
             sys.executable,
             "-c",
             "import sys, med_vlm_mlx.medmlx; "
-            "heavy = {'mlx', 'mlx.core', 'transformers', 'requests', 'PIL'} & set(sys.modules); "
+            "heavy = {'mlx', 'mlx.core', 'transformers', 'requests', 'PIL', "
+            "'fastapi', 'starlette', 'uvicorn'} & set(sys.modules); "
             "assert not heavy, f'Eager imports on discovery: {sorted(heavy)}'",
         ],
         check=True,
     )
+
+
+def test_core_works_without_server_extra_and_server_entrypoint_guides_install() -> None:
+    """Core imports/CLI work without server extras; server raises MissingDependencyError."""
+    script = """
+import importlib, importlib.abc, sys
+from medmlx_core.errors import MissingDependencyError
+
+class _BlockServerDeps(importlib.abc.MetaPathFinder):
+    blocked = frozenset({"fastapi", "starlette", "uvicorn"})
+    def find_spec(self, fullname, path, target=None):
+        if fullname.partition(".")[0] in self.blocked:
+            raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
+        return None
+
+sys.meta_path.insert(0, _BlockServerDeps())
+
+import med_vlm_mlx
+import med_vlm_mlx.__main__ as cli_main
+import med_vlm_mlx.generate.cli
+import med_vlm_mlx.medmlx
+import med_vlm_mlx.session
+
+sys.argv = ["med-vlm-mlx", "--help"]
+cli_main.main()
+
+for action in (
+    lambda: importlib.import_module("med_vlm_mlx.server"),
+    lambda: (setattr(sys, "argv", ["med-vlm-mlx", "server"]), cli_main.main()),
+):
+    try:
+        action()
+    except MissingDependencyError as err:
+        assert isinstance(err, ImportError)
+        assert "med-vlm-mlx[server]" in str(err)
+        assert err.extra == "server"
+    else:
+        raise AssertionError("Expected MissingDependencyError when server extra is absent")
+"""
+    subprocess.run([sys.executable, "-c", script], check=True)
+
+
+def test_medmlx_reuse_cache_reuses_same_image_and_isolates_different_images(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MedGemmaModel reuses prompt cache on the same image and resets it on a different image."""
+    model = require_generation_model(_tiny_gemma3())
+    processor = _FakeProcessor()
+
+    def fake_prepare_inputs(
+        _processor: object,
+        *,
+        images: object = None,
+        prompts: str | list[str] | None = None,
+        **_kwargs: object,
+    ) -> ProcessedInputs:
+        assert isinstance(prompts, str)
+        text = prompts.removesuffix("<start_of_image>")
+        tokens = [2, 63, 63, 63, 63, *processor.tokenizer.encode(text)]
+        ids = mx.array([tokens], dtype=mx.int32)
+        pixels: mx.array | None = None
+        if isinstance(images, list) and images:
+            import numpy as np
+
+            with Image.open(cast(Path, images[0])) as img:
+                resized = img.convert("RGB").resize((4, 4))
+                arr = np.asarray(resized, dtype=np.float32) / 255.0
+            pixels = mx.array(np.transpose(arr, (2, 0, 1))[None, ...])
+        result: ProcessedInputs = {
+            "input_ids": ids,
+            "attention_mask": mx.ones(ids.shape, dtype=mx.bool_),
+        }
+        if pixels is not None:
+            result["pixel_values"] = pixels
+        return result
+
+    monkeypatch.setattr(dispatch, "prepare_inputs", fake_prepare_inputs)
+
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    for name, body in (
+        ("config.json", json.dumps({"model_type": "gemma3"})),
+        ("tokenizer.json", "{}"),
+        ("tokenizer_config.json", "{}"),
+        ("model.safetensors", "stub"),
+    ):
+        (weights / name).write_text(body)
+
+    image_a = tmp_path / "case_a.png"
+    image_b = tmp_path / "case_b.png"
+    Image.new("RGB", (8, 8), color=(10, 20, 30)).save(image_a)
+    Image.new("RGB", (8, 8), color=(90, 80, 70)).save(image_b)
+
+    import med_vlm_mlx.medmlx as plugin
+
+    real_session = Session.from_loaded(model, processor)
+
+    def open_real(_checkpoint: Path) -> Session:
+        return real_session
+
+    monkeypatch.setattr(plugin, "_open_session", open_real)
+
+    with pytest.raises(InvalidInputError, match="reuse_cache"):
+        load_model(model="medgemma", weights_path=weights, reuse_cache=cast(bool, "yes"))
+
+    with load_model(model="medgemma", weights_path=weights, reuse_cache=True) as loaded:
+        first = loaded.run(
+            image_path=image_a,
+            prompt="CXR:",
+            output_dir=tmp_path / "r1",
+            max_new_tokens=2,
+        )
+        second = loaded.run(
+            image_path=image_a,
+            prompt="CXR: lung?",
+            output_dir=tmp_path / "r2",
+            max_new_tokens=2,
+        )
+        # Switching to another patient image must clear cached KV state before running.
+        third = loaded.run(
+            image_path=image_b,
+            prompt="CXR: lung? ok",
+            output_dir=tmp_path / "r3",
+            max_new_tokens=2,
+        )
+        assert first["details"]["cached_tokens"] == 0
+        assert cast(int, second["details"]["cached_tokens"]) >= 9
+        assert third["details"]["cached_tokens"] == 0
+
+        loaded.clear_cache()
+        fourth = loaded.run(
+            image_path=image_b,
+            prompt="CXR: lung? ok!",
+            output_dir=tmp_path / "r4",
+            max_new_tokens=2,
+        )
+        assert fourth["details"]["cached_tokens"] == 0
+
+
+def test_apply_default_cache_limit_honors_core_and_env_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_runtime.apply_default_cache_limit delegates to medmlx_core when present and honors env."""
+    from medmlx_core import runtime as medmlx_runtime
+
+    from med_vlm_mlx._runtime import apply_default_cache_limit
+
+    seen: list[object] = []
+
+    def fake_core_apply(runtime_mx: object) -> int:
+        seen.append(runtime_mx)
+        return 256 << 20
+
+    monkeypatch.setattr(
+        medmlx_runtime, "apply_default_cache_limit", fake_core_apply, raising=False
+    )
+    assert apply_default_cache_limit() == 256 << 20
+    assert seen == [mx]
+
+    # When running against medmlx-core 0.3.7 (without apply_default_cache_limit), honor env policy.
+    monkeypatch.delattr(medmlx_runtime, "apply_default_cache_limit", raising=False)
+    previous = mx.set_cache_limit(1 << 30)
+    try:
+        monkeypatch.setenv("MEDMLX_MLX_CACHE_LIMIT_MB", "128")
+        assert apply_default_cache_limit() == 128 << 20
+        monkeypatch.setenv("MEDMLX_MLX_CACHE_LIMIT_MB", "unlimited")
+        assert apply_default_cache_limit() is None
+        monkeypatch.setenv("MEDMLX_MLX_CACHE_LIMIT_MB", "not-a-number")
+        with pytest.raises(InvalidInputError, match="MEDMLX_MLX_CACHE_LIMIT_MB"):
+            apply_default_cache_limit()
+        monkeypatch.setenv("MEDMLX_MLX_CACHE_LIMIT_MB", "٢٥٦")
+        with pytest.raises(InvalidInputError, match="MEDMLX_MLX_CACHE_LIMIT_MB"):
+            apply_default_cache_limit()
+    finally:
+        mx.set_cache_limit(previous)

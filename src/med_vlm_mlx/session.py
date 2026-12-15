@@ -11,6 +11,7 @@ from typing import Self, cast
 import mlx.core as mx
 from pydantic import TypeAdapter
 
+from med_vlm_mlx._runtime import apply_default_cache_limit
 from med_vlm_mlx.contracts import ImageSource, JSONObject
 from med_vlm_mlx.generate import GenerationResult, PromptCacheState, generate
 from med_vlm_mlx.generate.common import (
@@ -81,6 +82,7 @@ class Session:
         if not mx.metal.is_available():
             raise RuntimeError("Medical inference requires an Apple Silicon Mac with Metal")
         mx.set_default_device(mx.gpu)
+        apply_default_cache_limit()
         loaded_model, loaded_processor = load(
             str(path_or_hf_repo),
             revision=revision,

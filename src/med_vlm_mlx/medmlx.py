@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 type ModelId = Literal["medgemma", "medgemma-2"]
 type RunResult = _RunResult[dict[str, object]]
+type _ImageStamp = tuple[Path, int, int, int, int, int]
 
 OUTPUT_NAME = "report.json"
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg")
@@ -113,6 +114,20 @@ def _admit_checkpoint(weights_path: PathLike, expected_architecture: str) -> Pat
     return folder
 
 
+def _image_stamp(image: Path) -> _ImageStamp:
+    """Return resolved path and POSIX file metadata so cache reuse never crosses images."""
+    resolved = image.resolve()
+    stat = resolved.stat()
+    return (
+        resolved,
+        stat.st_dev,
+        stat.st_ino,
+        stat.st_size,
+        stat.st_mtime_ns,
+        stat.st_ctime_ns,
+    )
+
+
 def _validate_run_inputs(
     image_path: PathLike,
     prompt: str,
@@ -120,9 +135,13 @@ def _validate_run_inputs(
     max_new_tokens: int,
     overwrite: bool,
     checkpoint: Path,
+    *,
+    reuse_cache: bool = False,
 ) -> tuple[Path, Path]:
     if type(cast(object, overwrite)) is not bool:
         raise InvalidInputError("overwrite must be a boolean")
+    if type(cast(object, reuse_cache)) is not bool:
+        raise InvalidInputError("reuse_cache must be a boolean")
     if (
         type(cast(object, max_new_tokens)) is not int
         or not 1 <= max_new_tokens <= 2048
@@ -154,11 +173,15 @@ def _validate_run_inputs(
 @measure_stage("loading")
 def _open_session(checkpoint: Path) -> Session:
     try:
+        from med_vlm_mlx._runtime import apply_default_cache_limit
         from med_vlm_mlx.session import Session
     except ImportError as error:
         raise MissingDependencyError(str(error)) from error
     try:
+        apply_default_cache_limit()
         return Session(checkpoint, strict=True, local_files_only=True)
+    except InvalidInputError:
+        raise
     except RuntimeError as error:
         if "Metal" in str(error):
             raise MissingDependencyError(str(error)) from error
@@ -179,6 +202,7 @@ def _execute_report(
     prompt: str,
     max_new_tokens: int,
     target: Path,
+    reuse_cache: bool = False,
 ) -> RunResult:
     try:
         with measure_stage("inference"):
@@ -188,7 +212,7 @@ def _execute_report(
                 max_tokens=max_new_tokens,
                 temperature=0.0,
                 prefill_step_size=64,
-                reuse_cache=False,
+                reuse_cache=reuse_cache,
             )
     except (ValueError, RuntimeError, TypeError) as error:
         raise ModelExecutionError(f"MedGemma generation failed: {error}") from error
@@ -200,6 +224,7 @@ def _execute_report(
         "image_path": str(image),
         "text": result.text,
         "prompt_tokens": result.prompt_tokens,
+        "cached_tokens": result.cached_tokens,
         "generation_tokens": result.generation_tokens,
         "peak_memory_gb": round(result.peak_memory, 3),
         "weights_revision": revision,
@@ -218,13 +243,31 @@ def _execute_report(
 class MedGemmaModel:
     """One loaded MedGemma session reused across cohort cases until :meth:`close`."""
 
-    def __init__(self, *, model: ModelId, weights_path: PathLike) -> None:
+    def __init__(
+        self,
+        *,
+        model: ModelId,
+        weights_path: PathLike,
+        reuse_cache: bool = False,
+    ) -> None:
+        if type(cast(object, reuse_cache)) is not bool:
+            raise InvalidInputError("reuse_cache must be a boolean")
         architecture = _expected_architecture(model)
         checkpoint = _admit_checkpoint(weights_path, architecture)
         self._model_id = model
         self._checkpoint = checkpoint
         self._revision = weights_revision(checkpoint)
+        self._reuse_cache = reuse_cache
+        self._cached_image_stamp: _ImageStamp | None = None
         self._session: Session | None = _open_session(checkpoint)
+
+    def clear_cache(self) -> None:
+        """Reset prompt KV and vision caches while keeping model weights resident."""
+        session = self._session
+        if session is None:
+            raise RuntimeError("MedGemma model is closed")
+        self._cached_image_stamp = None
+        session.clear_cache()
 
     def run(
         self,
@@ -234,27 +277,60 @@ class MedGemmaModel:
         output_dir: PathLike,
         max_new_tokens: int = 2000,
         overwrite: bool = False,
+        reuse_cache: bool | None = None,
     ) -> RunResult:
-        """Generate a report for one case with the loaded checkpoint."""
+        """Generate a report for one case with the loaded checkpoint.
+
+        When ``reuse_cache`` is true (or defaults to true from :func:`load_model`),
+        the session reuses vision features and shared prompt KV prefixes across
+        repeated prompts on the same unchanged image file, and automatically clears
+        cached state whenever ``image_path`` changes on disk or switches images.
+        """
         session = self._session
         if session is None:
             raise RuntimeError("MedGemma model is closed")
+        use_cache = self._reuse_cache if reuse_cache is None else reuse_cache
         image, target = _validate_run_inputs(
-            image_path, prompt, output_dir, max_new_tokens, overwrite, self._checkpoint
+            image_path,
+            prompt,
+            output_dir,
+            max_new_tokens,
+            overwrite,
+            self._checkpoint,
+            reuse_cache=use_cache,
         )
-        return _execute_report(
-            session,
-            model_id=self._model_id,
-            checkpoint=self._checkpoint,
-            revision=self._revision,
-            image=image,
-            prompt=prompt,
-            max_new_tokens=max_new_tokens,
-            target=target,
-        )
+        stamp: _ImageStamp | None = None
+        if use_cache:
+            stamp = _image_stamp(image)
+            if self._cached_image_stamp is not None and self._cached_image_stamp != stamp:
+                session.clear_cache()
+                self._cached_image_stamp = None
+        elif self._cached_image_stamp is not None:
+            session.clear_cache()
+            self._cached_image_stamp = None
+        try:
+            result = _execute_report(
+                session,
+                model_id=self._model_id,
+                checkpoint=self._checkpoint,
+                revision=self._revision,
+                image=image,
+                prompt=prompt,
+                max_new_tokens=max_new_tokens,
+                target=target,
+                reuse_cache=use_cache,
+            )
+        except Exception:
+            if use_cache:
+                self._cached_image_stamp = None
+            raise
+        if use_cache:
+            self._cached_image_stamp = stamp
+        return result
 
     def close(self) -> None:
         """Release the loaded weights and MLX memory."""
+        self._cached_image_stamp = None
         if self._session is not None:
             self._session.close()
             self._session = None
@@ -268,9 +344,14 @@ class MedGemmaModel:
         self.close()
 
 
-def load_model(*, model: ModelId, weights_path: PathLike) -> MedGemmaModel:
+def load_model(
+    *,
+    model: ModelId,
+    weights_path: PathLike,
+    reuse_cache: bool = False,
+) -> MedGemmaModel:
     """Load MedGemma once for a MedMLX cohort or sequential local runs."""
-    return MedGemmaModel(model=model, weights_path=weights_path)
+    return MedGemmaModel(model=model, weights_path=weights_path, reuse_cache=reuse_cache)
 
 
 def run(
@@ -282,6 +363,7 @@ def run(
     weights_path: PathLike,
     max_new_tokens: int = 2000,
     overwrite: bool = False,
+    reuse_cache: bool = False,
 ) -> RunResult:
     """Generate a JSON report from one local PNG or JPEG using a local MedGemma checkpoint.
 
@@ -297,6 +379,9 @@ def run(
         weights_path: Local MLX safetensors checkpoint directory matching the model family.
         max_new_tokens: Maximum generated tokens, from 1 to 2048 (default 2000).
         overwrite: Replace an existing ``report.json`` atomically when true.
+        reuse_cache: Reuse vision and prompt KV caches across repeated prompts on the
+            same image when running through a persistent :class:`MedGemmaModel`
+            (default ``False``).
 
     Returns:
         ``{"outputs": {"report"}, "artifacts": {"report"}, "details": ...}``
@@ -305,16 +390,23 @@ def run(
     architecture = _expected_architecture(model)
     checkpoint = _admit_checkpoint(weights_path, architecture)
     image, target = _validate_run_inputs(
-        image_path, prompt, output_dir, max_new_tokens, overwrite, checkpoint
+        image_path,
+        prompt,
+        output_dir,
+        max_new_tokens,
+        overwrite,
+        checkpoint,
+        reuse_cache=reuse_cache,
     )
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
-    with load_model(model=model, weights_path=checkpoint) as loaded:
+    with load_model(model=model, weights_path=checkpoint, reuse_cache=reuse_cache) as loaded:
         return loaded.run(
             image_path=image,
             prompt=prompt,
             output_dir=target.parent,
             max_new_tokens=max_new_tokens,
             overwrite=overwrite,
+            reuse_cache=reuse_cache,
         )
 
 
