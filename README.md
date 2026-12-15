@@ -7,7 +7,7 @@ Ask questions about medical images through Python, the command line or HTTP.
 [![PyPI](https://img.shields.io/pypi/v/med-vlm-mlx)](https://pypi.org/project/med-vlm-mlx/)
 [![Python](https://img.shields.io/pypi/pyversions/med-vlm-mlx)](https://pypi.org/project/med-vlm-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/med-vlm-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-MIT-blue)](https://github.com/MedMLX/med-vlm-mlx/blob/v0.5.1/LICENSE)
+[![License](https://img.shields.io/badge/License-MIT-blue)](https://github.com/MedMLX/med-vlm-mlx/blob/v0.6.0/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-MedGemma-yellow)](https://huggingface.co/mlx-community/medgemma-1.5-4b-it-4bit)
 [![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
@@ -39,10 +39,10 @@ Weights and memory use decimal GB. All five checkpoints use MLX quantization.
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
-uv pip install "med-vlm-mlx>=0.5.1"
+uv pip install "med-vlm-mlx>=0.6.0"
 ```
 
-Install `"med-vlm-mlx[server]>=0.5.1"` instead to add the HTTP server.
+Install `"med-vlm-mlx[server]>=0.6.0"` instead to add the HTTP server.
 
 The package imports as `med_vlm_mlx` and registers `medgemma` and `medgemma-2`
 directly with MedMLX, so it installs alongside upstream `mlx-vlm` and other
@@ -182,7 +182,7 @@ To test all three interfaces, set `MEDGEMMA2_E4B_WEIGHTS` and
 The server needs the `server` extra (FastAPI and Uvicorn).
 
 ```bash
-uv pip install "med-vlm-mlx[server]>=0.5.1"
+uv pip install "med-vlm-mlx[server]>=0.6.0"
 med-vlm-mlx server --host 127.0.0.1 --port 8080 --model medgemma
 
 curl http://127.0.0.1:8080/v1/chat/completions \
@@ -228,7 +228,7 @@ accept a local checkpoint folder as `weights_path` and support `medmlx` cohort
 runs.
 
 ```sh
-uv tool install --python 3.13 "medmlx[mcp]" --with "med-vlm-mlx>=0.5.1"
+uv tool install --python 3.13 "medmlx[mcp]" --with "med-vlm-mlx>=0.6.0"
 MEDMLX="$(uv tool dir --bin --color never)/medmlx"
 mkdir -p "$HOME/medmlx-work"
 claude mcp add --scope user medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-work"
@@ -240,4 +240,4 @@ For Codex, use `codex mcp add medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-wor
 
 ## License
 
-MIT, with Apache-2.0 adaptations. See [LICENSE](https://github.com/MedMLX/med-vlm-mlx/blob/v0.5.1/LICENSE) and [third-party notices](https://github.com/MedMLX/med-vlm-mlx/blob/v0.5.1/THIRD_PARTY_NOTICES.md). MedGemma weights are subject to the [Health AI Developer Foundations terms](https://developers.google.com/health-ai-developer-foundations/terms).
+MIT, with Apache-2.0 adaptations. See [LICENSE](https://github.com/MedMLX/med-vlm-mlx/blob/v0.6.0/LICENSE) and [third-party notices](https://github.com/MedMLX/med-vlm-mlx/blob/v0.6.0/THIRD_PARTY_NOTICES.md). MedGemma weights are subject to the [Health AI Developer Foundations terms](https://developers.google.com/health-ai-developer-foundations/terms).
