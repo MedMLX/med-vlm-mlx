@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, Callable, Protocol, TypeIs
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Protocol, ReadOnly, TypeIs, cast, runtime_checkable
 from typing import Unpack as Unpack
-from typing import runtime_checkable
 
 import mlx.core as mx
-from typing_extensions import ReadOnly, TypedDict
+from typing_extensions import TypedDict
 
 from med_vlm_mlx.contracts import (
     CacheEntry,
@@ -71,12 +70,16 @@ class ProcessorLike(Protocol):
         ...
 
 
+class _MutableThinkingTokenizer(Protocol):
+    thinking_budget_criteria: object | None
+
+
 def resolve_tokenizer(processor: object) -> TokenizerLike:
     """Resolve a text processor after its generation hooks have been installed."""
     tokenizer = getattr(processor, "tokenizer", processor)
     # The thinking hook is optional until the first generation request.
     if not hasattr(tokenizer, "thinking_budget_criteria"):
-        setattr(tokenizer, "thinking_budget_criteria", None)
+        cast(_MutableThinkingTokenizer, tokenizer).thinking_budget_criteria = None
     if not isinstance(tokenizer, TokenizerLike):
         raise TypeError(
             "Text generation requires a tokenizer with installed generation hooks"

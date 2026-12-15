@@ -1,4 +1,4 @@
-"""Property-based and boundary regression tests for vision, cache, sampler, and attention invariants."""
+"""Property-based and boundary regression tests for vision, cache and attention invariants."""
 
 from __future__ import annotations
 
@@ -359,8 +359,13 @@ def test_attention_rejects_rotating_cache_with_nonzero_keep() -> None:
         query_pre_attn_scalar=8,
     )
     attn = Attention(cfg, layer_idx=0)
+    from typing import Protocol
+
+    class _KeepableCache(Protocol):
+        keep: int
+
     brc = BatchRotatingKVCache(max_size=4, left_padding=[0])
-    setattr(brc, "keep", 2)
+    cast(_KeepableCache, brc).keep = 2
     validity, blocks = image_attention_metadata(mx.array([[2, 3, 4]]), None, 63)
     with pytest.raises(ValueError, match="keep=0"):
         attn(
@@ -390,7 +395,7 @@ def test_batch_rotating_kv_cache_extend_and_window_mask() -> None:
 def test_gemma3_get_input_embeddings_validates_2d_shape_and_decode_skips_host_sync(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Empty/non-2D input_ids fail fast and Gemma3 decode reuses prompt metadata without evaluate()."""
+    """Empty/non-2D input_ids fail fast and Gemma3 decode reuses prompt metadata directly."""
     from med_vlm_mlx.models.gemma3 import language as gemma3_language
 
     model = _tiny_gemma_model()

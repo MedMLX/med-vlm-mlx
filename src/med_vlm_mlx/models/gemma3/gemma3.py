@@ -1,7 +1,7 @@
 """Gemma3 multimodal model (MedGemma): SigLIP tower, projector and decoder."""
 
 from collections.abc import Mapping, Sequence
-from typing import Optional, Self, TypedDict, Unpack
+from typing import Self, TypedDict, Unpack
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -86,12 +86,12 @@ class Gemma3MultiModalProjector(nn.Module):
             dtype of ``x``. Features are not yet divided by the embedding
             scaler; see :meth:`Model.prepare_inputs_for_multimodal`.
         """
-        b, _, l = x.shape
+        b, _, hidden_dim = x.shape
 
         reshaped_vision_outputs = mx.transpose(x, (0, 2, 1))
         reshaped_vision_outputs = mx.reshape(
             reshaped_vision_outputs,
-            (b, l, self.patches_per_image, self.patches_per_image),
+            (b, hidden_dim, self.patches_per_image, self.patches_per_image),
         )
 
         # Transpose to place h, w in indices 1, 2
@@ -195,9 +195,9 @@ class Model(nn.Module):
 
     def get_input_embeddings(
         self,
-        input_ids: Optional[mx.array] = None,
-        pixel_values: Optional[mx.array] = None,
-        mask: Optional[mx.array] = None,
+        input_ids: mx.array | None = None,
+        pixel_values: mx.array | None = None,
+        mask: mx.array | None = None,
         **kwargs: Unpack[EmbeddingOptions],
     ) -> InputEmbeddingsFeatures:
         """Embed tokens, merge image features and build the prompt mask.
@@ -248,15 +248,13 @@ class Model(nn.Module):
 
         inputs_embeds = self.language_model.model.embed_tokens(input_ids)
 
-        cached = kwargs.get("cached_image_features", None)
+        cached = kwargs.get("cached_image_features")
         vision_cache = kwargs.get("vision_cache")
-        namespace = (
-            self._vision_namespace(inputs_embeds.dtype)
-            if vision_cache is not None
-            else None
-        )
+        cache_key: tuple[object, ...] | None = None
         if cached is None and vision_cache is not None:
-            cached = vision_cache.get(pixel_values, namespace=namespace)
+            namespace = self._vision_namespace(inputs_embeds.dtype)
+            cache_key = vision_cache.cache_key(pixel_values, namespace=namespace)
+            cached = vision_cache.get_key(cache_key)
             if cached is not None and not isinstance(cached, mx.array):
                 raise TypeError("Gemma cached image features must be one MLX array")
         if cached is not None:
@@ -266,8 +264,8 @@ class Model(nn.Module):
                 pixel_values,
                 dtype=inputs_embeds.dtype,
             )
-            if vision_cache is not None:
-                vision_cache.put(pixel_values, image_features, namespace=namespace)
+            if vision_cache is not None and cache_key is not None:
+                vision_cache.put_key(cache_key, image_features)
 
         final_inputs_embeds = self._merge_multimodal_embeddings(
             self.config.image_token_index,
@@ -360,7 +358,7 @@ class Model(nn.Module):
         self,
         input_ids: mx.array,
         pixel_values: mx.array,
-        mask: Optional[mx.array] = None,
+        mask: mx.array | None = None,
         cache: Sequence[AttentionCache | None] | None = None,
         **kwargs: ModelArgument,
     ):

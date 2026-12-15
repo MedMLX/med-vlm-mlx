@@ -4,10 +4,10 @@ from med_vlm_mlx.models.gemma3.config import ModelConfig, TextConfig, VisionConf
 from med_vlm_mlx.models.gemma3.gemma3 import LanguageModel, Model, VisionModel
 
 __all__ = [
+    "LanguageModel",
+    "Model",
     "ModelConfig",
     "TextConfig",
     "VisionConfig",
-    "LanguageModel",
-    "Model",
     "VisionModel",
 ]

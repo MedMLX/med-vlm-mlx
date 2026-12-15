@@ -124,7 +124,10 @@ def test_duplicate_tensor_across_loose_files_is_rejected(
         (tmp_path / "model.safetensors.index.json").write_text(
             json.dumps({"weight_map": stale})
         )
-    with pytest.raises(ValueError, match="a.safetensors.*b.safetensors|b.safetensors.*a.safetensors"):
+    with pytest.raises(
+        ValueError,
+        match=r"a\.safetensors.*b\.safetensors|b\.safetensors.*a\.safetensors",
+    ):
         load_model(tmp_path)
 
 

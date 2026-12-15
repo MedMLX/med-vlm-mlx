@@ -164,7 +164,9 @@ def _open_session(checkpoint: Path) -> Session:
             raise MissingDependencyError(str(error)) from error
         raise ModelExecutionError(str(error)) from error
     except (OSError, ValueError, KeyError) as error:
-        raise AssetNotReadyError(f"Cannot load MedGemma weights from {checkpoint}: {error}") from error
+        raise AssetNotReadyError(
+            f"Cannot load MedGemma weights from {checkpoint}: {error}"
+        ) from error
 
 
 def _execute_report(

@@ -1,6 +1,5 @@
 """Vision encoder attention and feed-forward building blocks."""
 
-from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -19,11 +18,11 @@ class VisionAttention(nn.Module):
         self,
         dims: int,
         num_heads: int,
-        query_input_dims: Optional[int] = None,
-        key_input_dims: Optional[int] = None,
-        value_input_dims: Optional[int] = None,
-        value_dims: Optional[int] = None,
-        value_output_dims: Optional[int] = None,
+        query_input_dims: int | None = None,
+        key_input_dims: int | None = None,
+        value_input_dims: int | None = None,
+        value_dims: int | None = None,
+        value_output_dims: int | None = None,
         bias: bool = True,
     ):
         """Build the projections; ``dims`` must divide evenly by ``num_heads``."""

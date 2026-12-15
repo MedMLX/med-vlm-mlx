@@ -8,7 +8,7 @@ https://github.com/huggingface/transformers/blob/main/src/transformers/models/ge
 import re
 from os import PathLike
 from pathlib import Path
-from typing import Protocol, Unpack, cast
+from typing import ClassVar, Protocol, Unpack, cast
 
 import numpy as np
 from transformers.audio_utils import AudioInput
@@ -37,9 +37,7 @@ from med_vlm_mlx.contracts import (
 from med_vlm_mlx.models.base import load_chat_template, to_mlx
 from med_vlm_mlx.models.media_types import ImageBatch, is_image_batch
 from med_vlm_mlx.models.processing import (
-    BatchDecodeTokens,
     DecodeIds,
-    DecodeTokens,
     load_tokenizer,
     tokenize_inputs,
 )
@@ -48,16 +46,13 @@ from med_vlm_mlx.models.processing import (
 class _InitializeGemma(Protocol):
     def __call__(
         self,
+        instance: ProcessorMixin,
         *,
         image_processor: ImageProcessingMixin,
         tokenizer: PreTrainedTokenizerBase,
         chat_template: str | dict[str, str] | None,
         **kwargs: ProcessorValue,
     ) -> None: ...
-
-
-class _FetchImages(Protocol):
-    def __call__(self, images: ImageBatch) -> object: ...
 
 
 class _NestedImages(Protocol):
@@ -68,10 +63,39 @@ class _ProcessImages(Protocol):
     def __call__(self, images: ImageBatch, **kwargs: ProcessorValue) -> object: ...
 
 
-class _LoadImageProcessor(Protocol):
-    def __call__(
+class _AutoImageProcessorClass(Protocol):
+    def from_pretrained(
         self, path: str | Path, **kwargs: ProcessorValue
     ) -> ImageProcessingMixin: ...
+
+
+class _TokenizerHelpers(Protocol):
+    def batch_decode(
+        self,
+        sequences: list[int] | list[list[int]] | InputTensor,
+        skip_special_tokens: bool = False,
+        clean_up_tokenization_spaces: bool | None = None,
+        **kwargs: JSONValue,
+    ) -> list[str]: ...
+
+    def decode(
+        self,
+        token_ids: DecodeIds,
+        skip_special_tokens: bool = False,
+        **kwargs: JSONValue,
+    ) -> str | list[str]: ...
+
+
+class _ImageProcessorWithFetch(Protocol):
+    def fetch_images(self, images: ImageBatch) -> object: ...
+
+
+class _HasData(Protocol):
+    data: object
+
+
+class _ToListable(Protocol):
+    def tolist(self) -> object: ...
 
 
 class Gemma3Processor(ProcessorMixin):
@@ -85,8 +109,8 @@ class Gemma3Processor(ProcessorMixin):
     audio are rejected.
     """
 
-    attributes = ["image_processor", "tokenizer"]
-    valid_kwargs = ["chat_template", "image_seq_length"]
+    attributes: ClassVar[list[str]] = ["image_processor", "tokenizer"]
+    valid_kwargs: ClassVar[list[str]] = ["chat_template", "image_seq_length"]
     image_processor_class = "AutoImageProcessor"
     tokenizer_class = "AutoTokenizer"
 
@@ -125,7 +149,8 @@ class Gemma3Processor(ProcessorMixin):
         image_tokens_expanded = "".join([image_token] * image_seq_length)
         self.full_image_sequence = f"\n\n{boi}{image_tokens_expanded}{eoi}\n\n"
 
-        cast(_InitializeGemma, getattr(super(), "__init__"))(
+        cast(_InitializeGemma, vars(ProcessorMixin)["__init__"])(
+            self,
             image_processor=image_processor,
             tokenizer=tokenizer,
             chat_template=chat_template,
@@ -196,7 +221,7 @@ class Gemma3Processor(ProcessorMixin):
         prompts = [item for item in (text or []) if isinstance(item, str)]
         image_inputs: ProcessedInputs = {}
         if images is not None:
-            fetched = cast(_FetchImages, getattr(self.image_processor, "fetch_images"))(
+            fetched = cast(_ImageProcessorWithFetch, self.image_processor).fetch_images(
                 images
             )
             if not is_image_batch(fetched):
@@ -217,10 +242,10 @@ class Gemma3Processor(ProcessorMixin):
                     images_kwargs[k] = options.pop(k)
 
             image_inputs = require_processed_inputs(
-                getattr(
+                cast(
+                    _HasData,
                     cast(_ProcessImages, self.image_processor)(images, **images_kwargs),
-                    "data",
-                )
+                ).data
             )
 
             # Create empty text to be replaced with placeholders
@@ -231,14 +256,15 @@ class Gemma3Processor(ProcessorMixin):
 
             if len(batched_images) != len(prompts):
                 raise ValueError(
-                    f"Received inconsistently sized batches of images ({len(batched_images)}) and text ({len(prompts)})."
+                    "Received inconsistently sized batches of images "
+                    f"({len(batched_images)}) and text ({len(prompts)})."
                 )
 
             # Replace image tokens by the full expanded sequence
             num_crops = image_inputs.pop("num_crops", None)
             if num_crops is not None:
                 if hasattr(num_crops, "tolist"):
-                    num_crops = getattr(num_crops, "tolist")()
+                    num_crops = cast(_ToListable, num_crops).tolist()
                 if not is_int_list(num_crops):
                     raise TypeError("Gemma num_crops must contain integer crop counts")
             if num_crops:
@@ -250,7 +276,7 @@ class Gemma3Processor(ProcessorMixin):
                 batch_num_crops = [[0] * len(imgs) for imgs in batched_images]
 
             for batch_idx, (prompt, imgs, crops) in enumerate(
-                zip(prompts, batched_images, batch_num_crops)
+                zip(prompts, batched_images, batch_num_crops, strict=True)
             ):
                 image_indexes = [
                     m.start() for m in re.finditer(re.escape(self.boi_token), prompt)
@@ -258,14 +284,16 @@ class Gemma3Processor(ProcessorMixin):
 
                 if len(imgs) != len(image_indexes):
                     raise ValueError(
-                        f"Prompt contained {len(image_indexes)} image tokens but received {len(imgs)} images."
+                        f"Prompt contained {len(image_indexes)} image tokens "
+                        f"but received {len(imgs)} images."
                     )
 
                 # Insert additional image tokens for Pan-and-Scan crops
-                for num, idx in reversed(list(zip(crops, image_indexes))):
+                for num, idx in reversed(list(zip(crops, image_indexes, strict=True))):
                     if num:
                         formatted_image_text = (
-                            f"Here is the original image {self.boi_token} and here are some crops to help you see better "
+                            f"Here is the original image {self.boi_token} "
+                            "and here are some crops to help you see better "
                             + " ".join([self.boi_token] * num)
                         )
                         prompt = (
@@ -302,7 +330,7 @@ class Gemma3Processor(ProcessorMixin):
         **kwargs: JSONValue,
     ) -> list[str]:
         """Decode batched token sequences with the wrapped tokenizer."""
-        return cast(BatchDecodeTokens, getattr(self.tokenizer, "batch_decode"))(
+        return cast(_TokenizerHelpers, self.tokenizer).batch_decode(
             sequences, skip_special_tokens, clean_up_tokenization_spaces, **kwargs
         )
 
@@ -313,7 +341,7 @@ class Gemma3Processor(ProcessorMixin):
         **kwargs: JSONValue,
     ) -> str | list[str]:
         """Decode token IDs with the wrapped tokenizer."""
-        return cast(DecodeTokens, getattr(self.tokenizer, "decode"))(
+        return cast(_TokenizerHelpers, self.tokenizer).decode(
             token_ids, skip_special_tokens, **kwargs
         )
 
@@ -324,7 +352,7 @@ class Gemma3Processor(ProcessorMixin):
         ``token_type_ids`` is always included, while ``num_crops`` is dropped
         because it is instruction metadata rather than a model tensor.
         """
-        tokenizer_input_names = self.tokenizer.model_input_names + ["token_type_ids"]
+        tokenizer_input_names = [*self.tokenizer.model_input_names, "token_type_ids"]
         image_processor_input_names: object = getattr(
             self.image_processor, "model_input_names", None
         )
@@ -399,8 +427,8 @@ class Gemma3Processor(ProcessorMixin):
 
         try:
             image_processor = cast(
-                _LoadImageProcessor, getattr(AutoImageProcessor, "from_pretrained")
-            )(
+                _AutoImageProcessorClass, AutoImageProcessor
+            ).from_pretrained(
                 pretrained_model_name_or_path,
                 use_fast=False,
                 **ip_overrides,
@@ -408,8 +436,8 @@ class Gemma3Processor(ProcessorMixin):
             )
         except ValueError:
             image_processor = cast(
-                _LoadImageProcessor, getattr(AutoImageProcessor, "from_pretrained")
-            )(
+                _AutoImageProcessorClass, AutoImageProcessor
+            ).from_pretrained(
                 pretrained_model_name_or_path,
                 **ip_overrides,
                 **kwargs,

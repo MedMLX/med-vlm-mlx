@@ -17,17 +17,31 @@ if TYPE_CHECKING:
     from med_vlm_mlx.convert import convert as convert
     from med_vlm_mlx.generate import (
         BatchResponse as BatchResponse,
+    )
+    from med_vlm_mlx.generate import (
         BatchStats as BatchStats,
+    )
+    from med_vlm_mlx.generate import (
         GenerationResult as GenerationResult,
+    )
+    from med_vlm_mlx.generate import (
         PromptCacheState as PromptCacheState,
+    )
+    from med_vlm_mlx.generate import (
         batch_generate as batch_generate,
+    )
+    from med_vlm_mlx.generate import (
         generate as generate,
+    )
+    from med_vlm_mlx.generate import (
         stream_generate as stream_generate,
     )
     from med_vlm_mlx.medmlx import load_model as load_model
     from med_vlm_mlx.medmlx import run as run
     from med_vlm_mlx.prompt_utils import (
         apply_chat_template as apply_chat_template,
+    )
+    from med_vlm_mlx.prompt_utils import (
         get_message_json as get_message_json,
     )
     from med_vlm_mlx.session import ChatResult as ChatResult
@@ -35,7 +49,11 @@ if TYPE_CHECKING:
     from med_vlm_mlx.tool_calls import chat as chat
     from med_vlm_mlx.utils import (
         load as load,
+    )
+    from med_vlm_mlx.utils import (
         prepare_inputs as prepare_inputs,
+    )
+    from med_vlm_mlx.utils import (
         process_image as process_image,
     )
     from med_vlm_mlx.vision_cache import VisionFeatureCache as VisionFeatureCache

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Optional, Protocol, Tuple, TypedDict, cast
+from typing import Protocol, TypedDict, cast
 
 from med_vlm_mlx.contracts import is_json_object
 
@@ -51,8 +51,8 @@ def _strip_content_markers(text: str) -> str:
 class ThinkingStreamDelta:
     """One stream step's reasoning and content, plus the closing marker flag."""
 
-    reasoning: Optional[str] = None
-    content: Optional[str] = None
+    reasoning: str | None = None
+    content: str | None = None
     thinking_closed: bool = False
 
 
@@ -73,8 +73,8 @@ class ThinkingStreamState:
     def __init__(
         self,
         enable_thinking: bool = False,
-        thinking_start_token: Optional[str] = None,
-        thinking_end_token: Optional[str] = None,
+        thinking_start_token: str | None = None,
+        thinking_end_token: str | None = None,
     ):
         """Configure markers and whether output already starts inside reasoning."""
         self.open_close_markers = self.build_open_close_markers(
@@ -169,9 +169,9 @@ class ThinkingStreamState:
     @classmethod
     def build_open_close_markers(
         cls,
-        thinking_start_token: Optional[str],
-        thinking_end_token: Optional[str],
-    ) -> Tuple[Tuple[str, str], ...]:
+        thinking_start_token: str | None,
+        thinking_end_token: str | None,
+    ) -> tuple[tuple[str, str], ...]:
         """Return the requested marker pair, then the built-in pairs, deduplicated."""
         markers: list[tuple[str, str]] = []
         if thinking_start_token and thinking_end_token:
@@ -182,7 +182,7 @@ class ThinkingStreamState:
         return tuple(markers)
 
     @staticmethod
-    def _find_first(text: str, markers: Tuple[str, ...]) -> Tuple[int, str]:
+    def _find_first(text: str, markers: tuple[str, ...]) -> tuple[int, str]:
         found_idx = -1
         found_marker = ""
         for marker in markers:
@@ -193,7 +193,7 @@ class ThinkingStreamState:
         return found_idx, found_marker
 
     @staticmethod
-    def _split_partial(text: str, markers: Tuple[str, ...]) -> Tuple[str, str]:
+    def _split_partial(text: str, markers: tuple[str, ...]) -> tuple[str, str]:
         hold = 0
         for marker in markers:
             max_len = min(len(marker) - 1, len(text))
@@ -272,8 +272,8 @@ def _response_template_tokenizer(processor: object) -> object | None:
 def make_response_stream_state(
     processor: object,
     enable_thinking: bool = False,
-    thinking_start_token: Optional[str] = None,
-    thinking_end_token: Optional[str] = None,
+    thinking_start_token: str | None = None,
+    thinking_end_token: str | None = None,
     *,
     prompt_prefix: str = "",
 ):
@@ -305,8 +305,8 @@ def make_response_stream_state(
 def prompt_has_open_thinking(
     prompt: object,
     enable_thinking: bool = False,
-    thinking_start_token: Optional[str] = None,
-    thinking_end_token: Optional[str] = None,
+    thinking_start_token: str | None = None,
+    thinking_end_token: str | None = None,
 ) -> bool:
     """Return whether generation starts inside a prompt-opened thinking block."""
     if not isinstance(prompt, str):
@@ -345,13 +345,13 @@ def _clean_reasoning(reasoning: str, start_marker: str) -> str:
 
 def split_thinking(
     text: str,
-    thinking_start_token: Optional[str] = None,
-    thinking_end_token: Optional[str] = None,
+    thinking_start_token: str | None = None,
+    thinking_end_token: str | None = None,
     starts_in_thinking: bool = False,
     processor: object = None,
     *,
     prompt_prefix: str = "",
-) -> Tuple[Optional[str], str]:
+) -> tuple[str | None, str]:
     """Separate reasoning from content using the tokenizer template when available.
 
     ``prompt_prefix`` supplies the rendered prompt's parser context; the marker
@@ -373,12 +373,13 @@ def split_thinking(
             ):
                 reasoning = parsed.get("reasoning_content") or parsed.get("reasoning")
                 content = parsed.get("content")
-                if reasoning is None or isinstance(reasoning, str):
-                    if content is None or isinstance(content, str):
-                        return (
-                            reasoning.strip() if reasoning else None,
-                            content.strip() if content else "",
-                        )
+                if (reasoning is None or isinstance(reasoning, str)) and (
+                    content is None or isinstance(content, str)
+                ):
+                    return (
+                        reasoning.strip() if reasoning else None,
+                        content.strip() if content else "",
+                    )
         except (AttributeError, TypeError, ValueError):
             logger.debug(
                 "Falling back from tokenizer response-template parser", exc_info=True

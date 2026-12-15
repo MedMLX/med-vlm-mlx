@@ -1,12 +1,13 @@
 from functools import partial
-from typing import Optional
+from typing import cast
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from _medgemma_gemma4.rope import rotate_half as _rotate_half
 from _medgemma_gemma4.config import VisionConfig
+from _medgemma_gemma4.rope import rotate_half as _rotate_half
+from med_vlm_mlx.contracts import einsum, numpy_to_mlx
 
 
 @partial(mx.compile, shapeless=True)
@@ -115,7 +116,7 @@ class RMSNorm(nn.Module):
 
 def precompute_multidimensional_rope(
     positions: mx.array, head_dim: int, base_frequency: float, dtype: mx.Dtype
-):
+) -> tuple[tuple[mx.array, mx.array], ...]:
     """Precompute per-dimension ``(cos, sin)`` tables once per vision forward pass."""
     if positions.ndim == 2:
         half = head_dim // 2
@@ -140,7 +141,7 @@ def precompute_multidimensional_rope(
     )
     timescale = mx.power(base_frequency, freq_exponents)
     pos_f = positions.astype(mx.float32)
-    parts = []
+    parts: list[tuple[mx.array, mx.array]] = []
     for d in range(ndim):
         sinusoid_inp = pos_f[..., d : d + 1] / timescale
         cos_d = mx.cos(sinusoid_inp)
@@ -156,8 +157,11 @@ def precompute_multidimensional_rope(
 
 
 def apply_multidimensional_rope(
-    inputs, positions, base_frequency=100.0, rope_cos_sin=None
-):
+    inputs: mx.array,
+    positions: mx.array,
+    base_frequency: float = 100.0,
+    rope_cos_sin: tuple[tuple[mx.array, mx.array], ...] | None = None,
+) -> mx.array:
     """Apply multidimensional RoPE matching PT's apply_multidimensional_rope.
 
     Splits the head dimension into ndim parts and applies rotate_half
@@ -196,7 +200,12 @@ class VisionAttention(nn.Module):
         self.num_kv_heads = config.num_key_value_heads
         self.head_dim = config.head_dim
         self.hidden_size = config.hidden_size
-        self.rope_base_frequency = config.rope_parameters["rope_theta"]
+        raw_theta = (config.rope_parameters or {}).get("rope_theta", 100.0)
+        self.rope_base_frequency = (
+            float(raw_theta)
+            if isinstance(raw_theta, (int, float)) and not isinstance(raw_theta, bool)
+            else 100.0
+        )
 
         clip = getattr(config, "use_clipped_linears", False)
         self.q_proj = ClippableLinear(
@@ -232,14 +241,14 @@ class VisionAttention(nn.Module):
         self,
         x: mx.array,
         positions: mx.array,
-        mask: Optional[mx.array] = None,
-        rope_cos_sin=None,
+        mask: mx.array | None = None,
+        rope_cos_sin: tuple[tuple[mx.array, mx.array], ...] | None = None,
     ) -> mx.array:
         B, L, _ = x.shape
 
-        q = self.q_proj(x).reshape(B, L, self.num_heads, self.head_dim)
-        k = self.k_proj(x).reshape(B, L, self.num_kv_heads, self.head_dim)
-        v = self.v_proj(x).reshape(B, L, self.num_kv_heads, self.head_dim)
+        q = mx.reshape(self.q_proj(x), (B, L, self.num_heads, self.head_dim))
+        k = mx.reshape(self.k_proj(x), (B, L, self.num_kv_heads, self.head_dim))
+        v = mx.reshape(self.v_proj(x), (B, L, self.num_kv_heads, self.head_dim))
 
         q = self.q_norm(q)
         k = self.k_norm(k)
@@ -254,9 +263,9 @@ class VisionAttention(nn.Module):
         )
 
         # Transpose to [B, H, L, D] for SDPA
-        q = q.transpose(0, 2, 1, 3)
-        k = k.transpose(0, 2, 1, 3)
-        v = v.transpose(0, 2, 1, 3)
+        q = mx.transpose(q, (0, 2, 1, 3))
+        k = mx.transpose(k, (0, 2, 1, 3))
+        v = mx.transpose(v, (0, 2, 1, 3))
 
         # Pad head_dim to fused SDPA-supported size (64, 80, 128) to avoid NaN
         # from all-masked padding rows in non-fused fallback path
@@ -265,7 +274,7 @@ class VisionAttention(nn.Module):
         attn_output = ensure_fused_sdpa(q, k, v, scale=1.0, mask=mask)
 
         # [B, H, L, D] -> [B, L, H*D]
-        attn_output = attn_output.transpose(0, 2, 1, 3).reshape(B, L, -1)
+        attn_output = mx.reshape(mx.transpose(attn_output, (0, 2, 1, 3)), (B, L, -1))
 
         return self.o_proj(attn_output)
 
@@ -308,8 +317,8 @@ class VisionTransformerBlock(nn.Module):
         self,
         x: mx.array,
         positions: mx.array,
-        mask: Optional[mx.array] = None,
-        rope_cos_sin=None,
+        mask: mx.array | None = None,
+        rope_cos_sin: tuple[tuple[mx.array, mx.array], ...] | None = None,
     ) -> mx.array:
         normed = self.input_layernorm(x)
         attn_out = self.self_attn(
@@ -338,7 +347,7 @@ class VisionPatchEmbedder(nn.Module):
         )
 
     def _position_embeddings(
-        self, patch_positions: mx.array, padding_positions: Optional[mx.array]
+        self, patch_positions: mx.array, padding_positions: mx.array | None
     ) -> mx.array:
         pos = mx.clip(patch_positions, 0, self.position_embedding_size - 1)
         position_embeddings = (
@@ -361,9 +370,9 @@ class VisionPatchEmbedder(nn.Module):
         pW = W // p
 
         # Reshape: [B, C, pH, p, pW, p] -> permute to [B, pH, pW, p, p, C] -> [B, pH*pW, p*p*C]
-        patches = pixel_values.reshape(B, C, pH, p, pW, p)
-        patches = patches.transpose(0, 2, 4, 3, 5, 1)  # [B, pH, pW, p, p, C]
-        patches = patches.reshape(B, pH * pW, C * p * p)
+        patches = mx.reshape(pixel_values, (B, C, pH, p, pW, p))
+        patches = mx.transpose(patches, (0, 2, 4, 3, 5, 1))
+        patches = mx.reshape(patches, (B, pH * pW, C * p * p))
         patches = 2 * (patches - 0.5)
         return self.input_proj(patches.astype(self.input_proj.weight.dtype))
 
@@ -386,7 +395,7 @@ class VisionPatchEmbedder(nn.Module):
         self,
         pixel_values: mx.array,
         patch_positions: mx.array,
-        padding_positions: Optional[mx.array],
+        padding_positions: mx.array | None,
     ) -> mx.array:
         hidden_states = self._patchify(pixel_values)
         position_embeddings = self._position_embeddings(
@@ -402,7 +411,9 @@ class VisionPooler(nn.Module):
         self.default_output_length = config.default_output_length
         self.root_hidden_size = self.hidden_size**0.5
 
-    def _avg_pool_by_positions(self, x, patch_positions, length):
+    def _avg_pool_by_positions(
+        self, x: mx.array, patch_positions: mx.array, length: int
+    ) -> tuple[mx.array, mx.array]:
         input_seq_len = x.shape[1]
         k = int((input_seq_len // length) ** 0.5)
         k_squared = k**2
@@ -412,13 +423,17 @@ class VisionPooler(nn.Module):
         kernel_idxs = mx.floor(clamped.astype(mx.float32) / k).astype(mx.int32)
         kernel_idxs = kernel_idxs[..., 0] + (max_x // k) * kernel_idxs[..., 1]
         weights = one_hot(kernel_idxs, length).astype(mx.float32) / k_squared
-        output = mx.einsum("bLl,bLd->bld", weights, x).astype(x.dtype)
+        output = einsum("bLl,bLd->bld", weights, x).astype(x.dtype)
         mask = mx.logical_not(mx.all(weights == 0, axis=1))
         return output, mask
 
     def __call__(
-        self, hidden_states, patch_positions, padding_positions, output_length=None
-    ):
+        self,
+        hidden_states: mx.array,
+        patch_positions: mx.array,
+        padding_positions: mx.array,
+        output_length: int | None = None,
+    ) -> tuple[mx.array, mx.array]:
         # Zero out padding tokens before pooling (matches HF's masked_fill)
         hidden_states = mx.where(
             mx.expand_dims(padding_positions, -1), 0.0, hidden_states
@@ -448,8 +463,8 @@ class VisionTransformerModel(nn.Module):
         self,
         hidden_states: mx.array,
         positions: mx.array,
-        mask: Optional[mx.array],
-        rope_cos_sin=None,
+        mask: mx.array | None,
+        rope_cos_sin: tuple[tuple[mx.array, mx.array], ...] | None = None,
     ) -> mx.array:
         for layer in self.layers:
             hidden_states = layer(
@@ -483,7 +498,13 @@ class VisionModel(nn.Module):
             self.std_bias = mx.zeros((config.hidden_size,))
             self.std_scale = mx.ones((config.hidden_size,))
 
-    def _patch_positions_single(self, H, W, max_patches=None):
+    def _patch_positions_single(
+        self, H: int, W: int, max_patches: int | None = None
+    ) -> tuple[
+        np.ndarray[tuple[int, ...], np.dtype[np.int32]],
+        np.ndarray[tuple[int, ...], np.dtype[np.bool_]],
+        int,
+    ]:
         """Compute patch positions and padding mask for a single image."""
         if max_patches is None:
             max_patches = self.max_patches
@@ -507,52 +528,60 @@ class VisionModel(nn.Module):
         if num_padding > 0:
             padding_mask[num_patches:] = True
 
-        return patch_positions.astype(np.int32), padding_mask, num_patches
+        return (
+            cast(
+                np.ndarray[tuple[int, ...], np.dtype[np.int32]],
+                patch_positions.astype(np.int32),
+            ),
+            cast(np.ndarray[tuple[int, ...], np.dtype[np.bool_]], padding_mask),
+            num_patches,
+        )
 
-    def __call__(self, pixel_values, pixel_position_ids=None) -> mx.array:
+    def __call__(
+        self,
+        pixel_values: mx.array | list[mx.array],
+        pixel_position_ids: mx.array | list[mx.array] | None = None,
+    ) -> mx.array:
         # Handle list of different-sized images: process each individually
         if isinstance(pixel_values, list):
-            all_real = []
-            position_items = (
-                pixel_position_ids
+            all_real: list[mx.array] = []
+            position_items: list[mx.array | None] = (
+                list(pixel_position_ids)
                 if isinstance(pixel_position_ids, list)
                 else [None] * len(pixel_values)
             )
-            for img, pos in zip(pixel_values, position_items):
-                if not isinstance(img, mx.array):
-                    img = mx.array(img)
-                if pos is not None and not isinstance(pos, mx.array):
-                    pos = mx.array(pos)
+            for img, pos in zip(pixel_values, position_items, strict=True):
                 if pos is None and img.ndim == 3:
                     img = img[None]
                 result = self(img, pos)
                 all_real.append(result[0])  # remove batch dim
             return mx.concatenate(all_real, axis=0)[None]
 
-        if not isinstance(pixel_values, mx.array):
-            pixel_values = mx.array(pixel_values)
-
         pool_sq = self.pooling_kernel_size**2
         output_length = self.default_output_length
 
         unpadded_grid_shape = None
+        if isinstance(pixel_position_ids, list):
+            raise ValueError(
+                "pixel_position_ids may only be a list when pixel_values is a list"
+            )
         if pixel_position_ids is not None:
-            if not isinstance(pixel_position_ids, mx.array):
-                pixel_position_ids = mx.array(pixel_position_ids)
             if pixel_values.ndim == 2:
                 pixel_values = pixel_values[None]
             if pixel_position_ids.ndim == 2:
                 pixel_position_ids = pixel_position_ids[None]
             if pixel_values.ndim == 4:
                 bsz, frames, seq_len, patch_dim = pixel_values.shape
-                pixel_values = pixel_values.reshape(bsz * frames, seq_len, patch_dim)
-                pixel_position_ids = pixel_position_ids.reshape(
-                    bsz * frames, seq_len, 2
+                pixel_values = mx.reshape(
+                    pixel_values, (bsz * frames, seq_len, patch_dim)
+                )
+                pixel_position_ids = mx.reshape(
+                    pixel_position_ids, (bsz * frames, seq_len, 2)
                 )
 
             patch_positions = pixel_position_ids
             padding_positions = mx.all(patch_positions == -1, axis=-1)
-            B = pixel_values.shape[0]
+            batch_size = pixel_values.shape[0]
             output_length = pixel_values.shape[1] // pool_sq
             inputs_embeds = self.patch_embedder.embed_patches(
                 pixel_values, patch_positions, padding_positions
@@ -568,7 +597,7 @@ class VisionModel(nn.Module):
             )
             attn_mask = mx.expand_dims(attn_mask, 1)
         else:
-            B, C, H, W = pixel_values.shape
+            batch_size, _C, H, W = pixel_values.shape
             pH = H // self.patch_size
             pW = W // self.patch_size
             num_real = pH * pW
@@ -577,8 +606,18 @@ class VisionModel(nn.Module):
                 H, W, max_patches=num_real
             )
             # Tile for batch
-            patch_positions = mx.array(np.tile(positions[None], (B, 1, 1)))
-            padding_positions = mx.array(np.tile(padding_mask[None], (B, 1)))
+            patch_positions = numpy_to_mlx(
+                cast(
+                    np.ndarray[tuple[int, ...], np.dtype[np.int32]],
+                    np.tile(positions[None], (batch_size, 1, 1)),
+                )
+            )
+            padding_positions = numpy_to_mlx(
+                cast(
+                    np.ndarray[tuple[int, ...], np.dtype[np.bool_]],
+                    np.tile(padding_mask[None], (batch_size, 1)),
+                )
+            )
             inputs_embeds = self.patch_embedder(
                 pixel_values, patch_positions, None
             )
@@ -604,16 +643,15 @@ class VisionModel(nn.Module):
 
         if unpadded_grid_shape is not None:
             oH, kH, oW, kW = unpadded_grid_shape
-            pooled = (
-                hidden_states.astype(mx.float32)
-                .reshape(B, oH, kH, oW, kW, self.config.hidden_size)
-                .mean(axis=(2, 4))
-                .reshape(B, output_length, self.config.hidden_size)
-                .astype(hidden_states.dtype)
-                * self.pooler.root_hidden_size
-            )
-            hidden_states = pooled.reshape(
-                1, B * output_length, self.config.hidden_size
+            pooled = mx.reshape(
+                mx.reshape(
+                    hidden_states.astype(mx.float32),
+                    (batch_size, oH, kH, oW, kW, self.config.hidden_size),
+                ).mean(axis=(2, 4)),
+                (batch_size, output_length, self.config.hidden_size),
+            ).astype(hidden_states.dtype) * self.pooler.root_hidden_size
+            hidden_states = mx.reshape(
+                pooled, (1, batch_size * output_length, self.config.hidden_size)
             )
         else:
             pooled, pool_mask = self.pooler(
@@ -623,14 +661,13 @@ class VisionModel(nn.Module):
                 output_length=output_length,
             )
 
-            if pool_mask.shape[1] == output_length:
-                valid_mask = pool_mask
-            else:
-                valid_mask = ~pool_mask
+            valid_mask = pool_mask if pool_mask.shape[1] == output_length else ~pool_mask
 
             all_real = []
-            for i in range(B):
-                n_valid = int(valid_mask[i].astype(mx.int32).sum().item())
+            for i in range(batch_size):
+                n_valid = int(
+                    cast(int, valid_mask[i].astype(mx.int32).sum().item())
+                )
                 all_real.append(pooled[i, :n_valid])
 
             hidden_states = mx.concatenate(all_real, axis=0)[None]
@@ -641,8 +678,8 @@ class VisionModel(nn.Module):
         return hidden_states
 
     @staticmethod
-    def sanitize(weights):
-        sanitized = {}
+    def sanitize(weights: dict[str, mx.array]) -> dict[str, mx.array]:
+        sanitized: dict[str, mx.array] = {}
         for k, v in weights.items():
             sanitized[k] = v
         return sanitized

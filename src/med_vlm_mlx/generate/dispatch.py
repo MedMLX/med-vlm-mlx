@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from typing import Generator, List, Optional, cast
+from typing import Protocol, cast
 
 import mlx.core as mx
 from medmlx_core.timing import measure_stage
@@ -22,10 +22,24 @@ from med_vlm_mlx.contracts import (
     is_int_list,
     is_pixel_values,
 )
+from med_vlm_mlx.generate.ar import generate_step
+from med_vlm_mlx.generate.ar import normalize_resize_shape as normalize_resize_shape
 from med_vlm_mlx.generate.common import (
     GenerationResult,
     generation_stream,
     wired_limit,
+)
+from med_vlm_mlx.generate.types import (
+    GenerateStepKwargs,
+    GenerateTextKwargs,
+    GenerationOptionsBase,
+    ProcessorForwardOptions,
+    ProcessorLike,
+    StreamGenerateKwargs,
+    TokenEncoder,
+    TokenizerLike,
+    Unpack,
+    resolve_tokenizer,
 )
 from med_vlm_mlx.models import cache
 from med_vlm_mlx.models.gemma3.attention import image_attention_metadata
@@ -45,19 +59,9 @@ DEFAULT_THINKING_START_TOKEN = "<think>"
 DEFAULT_THINKING_END_TOKEN = "</think>"
 
 
-from med_vlm_mlx.generate.ar import normalize_resize_shape as normalize_resize_shape
-from med_vlm_mlx.generate.types import (
-    GenerateStepKwargs,
-    GenerateTextKwargs,
-    GenerationOptionsBase,
-    ProcessorForwardOptions,
-    ProcessorLike,
-    StreamGenerateKwargs,
-    TokenEncoder,
-    TokenizerLike,
-    Unpack,
-    resolve_tokenizer,
-)
+class _TrimmableCache(Protocol):
+    def is_trimmable(self) -> bool: ...
+    def trim(self, n: int) -> object: ...
 
 
 @measure_stage("preprocessing")
@@ -138,8 +142,8 @@ def _cache_fully_retained(c: CacheEntry) -> bool:
 
 
 def _prefix_cache_trim_amount(
-    kv_cache: List[CacheEntry], prefix_len: int
-) -> Optional[int]:
+    kv_cache: list[CacheEntry], prefix_len: int
+) -> int | None:
     """Trailing tokens to drop so ``kv_cache`` keeps only its first ``prefix_len``.
 
     The old reuse path sliced key/value arrays directly --
@@ -155,14 +159,10 @@ def _prefix_cache_trim_amount(
     n_drop = max(0, cached_len - prefix_len)
     if n_drop:
         for c in kv_cache:
-            is_trimmable = getattr(c, "is_trimmable")
-            assert callable(is_trimmable)
-            if not (is_trimmable() and _cache_fully_retained(c)):
+            trimmable = cast(_TrimmableCache, c)
+            if not (trimmable.is_trimmable() and _cache_fully_retained(c)):
                 return None
     return n_drop
-
-
-from med_vlm_mlx.generate.ar import generate_step
 
 
 @contextmanager
@@ -292,9 +292,7 @@ def stream_generate(
             # Drop cached tokens past the shared prefix via each cache's own trim().
             for c in kv_cache:
                 if n_drop:
-                    trim = getattr(c, "trim")
-                    assert callable(trim)
-                    trim(n_drop)
+                    cast(_TrimmableCache, c).trim(n_drop)
             reused_prefix_len = prefix_len
             # Trim to only new tokens
             input_ids = input_ids[:, prefix_len:]
@@ -353,7 +351,7 @@ def stream_generate(
         language_model = model.language_model
         created_cache = cache.make_prompt_cache(
             language_model,
-            max_kv_size=kwargs.get("max_kv_size", None),
+            max_kv_size=kwargs.get("max_kv_size"),
         )
         if not is_cache_entry_list(created_cache):
             raise TypeError(
@@ -374,6 +372,7 @@ def stream_generate(
                     f"got multiple values for keyword argument '{key}'"
                 )
         step_kwargs = cast(GenerateStepKwargs, kwargs)
+        mx.reset_peak_memory()
         gen = generate_step(
             input_ids,
             model,
@@ -385,7 +384,7 @@ def stream_generate(
         tic = time.perf_counter()
 
         generated_tokens: list[int] = []
-        finish_reason: Optional[str] = None
+        finish_reason: str | None = None
         prompt_tps = 0.0
         token: int | mx.array | None = None
         logprobs: mx.array | None = None

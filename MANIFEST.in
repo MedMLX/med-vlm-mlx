@@ -1,0 +1,11 @@
+include LICENSE THIRD_PARTY_NOTICES.md README.md pyproject.toml
+recursive-include src *.py py.typed
+recursive-include vendor *.py
+global-exclude __pycache__ *.py[cod] *.DS_Store
+prune tests
+prune artifacts
+prune docs
+prune typings
+prune work
+prune .github
+exclude .gitignore uv.lock

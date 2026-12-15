@@ -256,9 +256,8 @@ def _template_processor(
         if (
             override is not None
             or getattr(candidate, "chat_template", None) is not None
-        ):
-            if isinstance(candidate, TemplateProcessor):
-                return candidate
+        ) and isinstance(candidate, TemplateProcessor):
+            return candidate
     if override is not None or any(
         getattr(candidate, "chat_template", None) is not None
         for candidate in (processor, getattr(processor, "tokenizer", None))

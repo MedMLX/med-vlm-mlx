@@ -7,7 +7,7 @@ import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from threading import local
-from typing import List, Optional, Protocol, cast, runtime_checkable
+from typing import Protocol, cast, runtime_checkable
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -117,9 +117,9 @@ def _policy_enabled(policy: object) -> bool:
 
 def default_prefill_step_size_for_offload(
     model: object,
-    prefill_step_size: Optional[int],
+    prefill_step_size: int | None,
     default: int,
-) -> Optional[int]:
+) -> int | None:
     """A one-shot lazy prefill pins every touched expert in a single graph
     until the final eval, defeating ``ExpertStore``'s LRU budget regardless
     of ``prefill_step_size``'s own chunked-prefill benefits elsewhere -- so
@@ -174,10 +174,7 @@ def chunked_prefill_enabled(
                 )
             )
 
-    if any(getattr(candidate, "no_chunked_prefill", False) for candidate in candidates):
-        return False
-
-    return True
+    return not any(getattr(candidate, "no_chunked_prefill", False) for candidate in candidates)
 
 
 def maybe_quantize_kv_cache(
@@ -215,7 +212,7 @@ def maybe_quantize_kv_cache(
 @contextlib.contextmanager
 def wired_limit(
     model: nn.Module | GenerationModelLike | LanguageModelLike,
-    streams: Optional[List[mx.Stream | mx.ThreadLocalStream]] = None,
+    streams: list[mx.Stream | mx.ThreadLocalStream] | None = None,
 ):
     """Temporarily set the wired memory limit for generation."""
     if not mx.metal.is_available():
@@ -263,8 +260,8 @@ class GenerationResult:
     """
 
     text: str = ""
-    token: Optional[int] = None
-    logprobs: mx.array | List[float] | None = None
+    token: int | None = None
+    logprobs: mx.array | list[float] | None = None
     prompt_tokens: int = 0
     generation_tokens: int = 0
     total_tokens: int = 0
@@ -272,9 +269,9 @@ class GenerationResult:
     generation_tps: float = 0.0
     peak_memory: float = 0.0
     cached_tokens: int = 0
-    finish_reason: Optional[str] = None
+    finish_reason: str | None = None
     text_already_printed: bool = False
-    token_ids: Optional[List[int]] = None
+    token_ids: list[int] | None = None
 
 
 class PromptCacheState:
@@ -282,8 +279,8 @@ class PromptCacheState:
 
     def __init__(self):
         """Start without cached tokens or cache entries."""
-        self.cache: Optional[List[CacheEntry]] = None
-        self.token_ids: Optional[List[int]] = None
+        self.cache: list[CacheEntry] | None = None
+        self.token_ids: list[int] | None = None
 
     def find_prefix_length(self, new_ids: list[int]) -> int:
         """Return the number of leading tokens that match the cached ids."""

@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping, Sequence
 from functools import partial
-from typing import Optional, cast
+from typing import cast
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -424,10 +424,7 @@ class Gemma3Model(nn.Module):
             attention_mask_4d if attention_mask_4d is not None else prompt_key_validity
         )
         embedded_tokens = inputs_embeds is None
-        if inputs_embeds is None:
-            h = self.embed_tokens(inputs)
-        else:
-            h = inputs_embeds
+        h = self.embed_tokens(inputs) if inputs_embeds is None else inputs_embeds
 
         if embedded_tokens or self.scale_inputs_embeds:
             h = h * mx.array(self.config.hidden_size**0.5, mx.bfloat16).astype(h.dtype)
@@ -438,13 +435,17 @@ class Gemma3Model(nn.Module):
         global_cache = next(
             (
                 c
-                for layer, c in zip(self.layers, cache)
+                for layer, c in zip(self.layers, cache, strict=True)
                 if not layer.self_attn.is_sliding
             ),
             None,
         )
         local_cache = next(
-            (c for layer, c in zip(self.layers, cache) if layer.self_attn.is_sliding),
+            (
+                c
+                for layer, c in zip(self.layers, cache, strict=True)
+                if layer.self_attn.is_sliding
+            ),
             None,
         )
 
@@ -579,7 +580,7 @@ class Gemma3Model(nn.Module):
         mask_cache: dict[tuple[bool, int, int, int], mx.array] | None = (
             {} if prompt_mask is not None else None
         )
-        for i, (layer, c) in enumerate(zip(self.layers, cache)):
+        for i, (layer, c) in enumerate(zip(self.layers, cache, strict=True)):
             is_global = (
                 i % self.sliding_window_pattern == self.sliding_window_pattern - 1
             )
@@ -595,9 +596,7 @@ class Gemma3Model(nn.Module):
                 ref_offset = global_offset if is_global else local_offset
                 if c is None and ref_cache is None:
                     layer_offset = 0
-                elif c is ref_cache:
-                    layer_offset = ref_offset
-                elif (
+                elif c is ref_cache or (
                     (
                         isinstance(c, KVCache)
                         and isinstance(ref_cache, KVCache)
@@ -679,7 +678,7 @@ class LanguageModel(nn.Module):
     def __call__(
         self,
         inputs: mx.array,
-        inputs_embeds: Optional[mx.array] = None,
+        inputs_embeds: mx.array | None = None,
         mask: mx.array | None = None,
         cache: Sequence[AttentionCache | None] | None = None,
         attention_mask_4d: mx.array | None = None,

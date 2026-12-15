@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Generator, Literal, Protocol, cast
+from typing import Literal, Protocol, cast
 
 from numpy.typing import NDArray
 from PIL import Image
@@ -86,10 +86,31 @@ class _VisionMasks(Protocol):
     ) -> dict[str, torch.Tensor | None]: ...
 
 
+class _GemmaRefModule(Protocol):
+    create_masks_for_vision_model: _VisionMasks
+
+
+class _TorchModule(Protocol):
+    def manual_seed(self, seed: int) -> torch.Generator: ...
+
+
+class _WorkerWithGpuEmbed(Protocol):
+    def __call__(
+        self,
+        worker: ResponseGenerator,
+        inputs: ProcessedInputs,
+        images: list[ImageSource],
+    ) -> tuple[mx.array, PromptInputs]: ...
+
+
+class _VisionConfigWithHead(Protocol):
+    vision_use_head: bool
+
+
 # Installed Transformers returns the two mask kinds but annotates only bare dict.
 create_masks_for_vision_model = cast(
-    _VisionMasks, getattr(gemma_reference, "create_masks_for_vision_model")
-)
+    _GemmaRefModule, gemma_reference
+).create_masks_for_vision_model
 
 
 CONTRACT = json.loads(
@@ -125,7 +146,7 @@ class TinyTextFields(TypedDict):
 
 def make_pair(sliding_window: int = 32) -> GemmaPair:
     mx.random.seed(17)
-    cast(Callable[[int], torch.Generator], getattr(torch, "manual_seed"))(17)
+    cast(_TorchModule, torch).manual_seed(17)
     shared = TinyTextFields(
         hidden_size=16,
         intermediate_size=32,
@@ -204,7 +225,14 @@ def greedy_steps(
 
 def xray_pixels(count: Literal[1, 4]) -> mx.array:
     """Resize the sourced radiograph or its quadrants for the tiny vision model."""
-    path = Path.home() / ".cache/medmlx/test-data/chest_xray.jpg"
+    path = Path(
+        os.environ.get(
+            "MEDMLX_TEST_XRAY",
+            Path.home() / ".cache/medmlx/test-data/chest_xray.jpg",
+        )
+    )
+    if not path.is_file():
+        pytest.skip("sourced test X-ray image is not available")
     with Image.open(path) as source:
         image = source.convert("RGB")
         width, height = image.size
@@ -325,9 +353,11 @@ def test_generation_entry_points_populate_and_reuse_vision_cache(
     cache = VisionFeatureCache()
 
     class Tokenizer:
-        vocab = {str(index): index for index in range(64)}
         stopping_criteria: StopCriteria = StoppingCriteria([])
         thinking_budget_criteria: ThinkingBudgetCriteria | None = None
+
+        def __init__(self) -> None:
+            self.vocab: dict[str, int] = {str(index): index for index in range(64)}
 
         def decode(self, token_ids: list[int]) -> str:
             return " ".join(str(token) for token in token_ids)
@@ -344,13 +374,10 @@ def test_generation_entry_points_populate_and_reuse_vision_cache(
 
     def request() -> NumericArray | list[int] | None:
         if entry == "http":
-            gpu_embed = cast(
-                Callable[
-                    [ProcessedInputs, list[ImageSource]], tuple[mx.array, PromptInputs]
-                ],
-                getattr(worker, "_gpu_embed"),
-            )
-            _, outputs = gpu_embed(
+            _, outputs = cast(
+                _WorkerWithGpuEmbed, vars(ResponseGenerator)["_gpu_embed"]
+            )(
+                worker,
                 {
                     "input_ids": ids,
                     "pixel_values": pixels,
@@ -396,9 +423,11 @@ def test_stream_generate_publishes_prompt_cache_before_final_result(
     ids, pixels, mask = image_inputs()
 
     class Tokenizer:
-        vocab = {str(index): index for index in range(64)}
         stopping_criteria: StopCriteria = StoppingCriteria([])
         thinking_budget_criteria: ThinkingBudgetCriteria | None = None
+
+        def __init__(self) -> None:
+            self.vocab: dict[str, int] = {str(index): index for index in range(64)}
 
         def decode(self, token_ids: list[int]) -> str:
             return " ".join(str(token) for token in token_ids)
@@ -1033,7 +1062,7 @@ def test_gemma_complete_vision_to_logits_matches_transformers(pair: GemmaPair) -
         patch_size=2,
     )
     # from_dict retained this legacy setting as an extra config attribute.
-    setattr(vision_config, "vision_use_head", False)
+    cast(_VisionConfigWithHead, vision_config).vision_use_head = False
     reference = Gemma3ForConditionalGeneration(
         Gemma3Config(
             text_config=pair.reference.config,

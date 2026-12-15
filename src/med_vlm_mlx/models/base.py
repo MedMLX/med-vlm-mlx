@@ -7,7 +7,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import (
-    Optional,
     Protocol,
     Self,
     TypeIs,
@@ -102,7 +101,7 @@ class InputEmbeddingsFeatures:
     """
 
     inputs_embeds: mx.array
-    attention_mask_4d: Optional[mx.array] = None
+    attention_mask_4d: mx.array | None = None
     prompt_key_validity: mx.array | None = None
     prompt_image_blocks: mx.array | None = None
 
@@ -178,7 +177,7 @@ class MaskCache(Protocol):
 def create_attention_mask(
     h: mx.array,
     cache: CacheComponent | mx.array | None = None,
-    window_size: Optional[int] = None,
+    window_size: int | None = None,
     return_array: bool = False,
 ) -> mx.array | str | None:
     """Build the mask for ``h.shape[1]`` query tokens.
@@ -292,8 +291,8 @@ def scaled_dot_product_attention(
     cache: CacheComponent | None,
     scale: float,
     mask: mx.array | str | None,
-    sinks: Optional[mx.array] = None,
-    window_size: Optional[int] = None,
+    sinks: mx.array | None = None,
+    window_size: int | None = None,
 ) -> mx.array:
     """Apply cache-aware attention with an array mask or MLX causal sentinel.
 
@@ -344,17 +343,10 @@ def check_array_shape(arr: mx.array) -> bool:
     if len(shape) == 4:
         out_channels, kH, KW, _ = shape
         # Check if out_channels is the largest, and kH and KW are the same
-        if (out_channels >= kH) and (out_channels >= KW) and (kH == KW):
-            return True
-        else:
-            return False
+        return (out_channels >= kH) and (out_channels >= KW) and (kH == KW)
     # Check if the shape has 3 dimensions
-    elif len(shape) == 3:
+    if len(shape) == 3:
         _, kW, out_channels = shape
         # Check if out_channels is the largest
-        if kW >= out_channels:
-            return True
-        else:
-            return False
-    else:
-        return False
+        return kW >= out_channels
+    return False

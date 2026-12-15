@@ -1,6 +1,5 @@
 """SigLIP vision tower for Gemma3/MedGemma image encoding."""
 
-from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -25,7 +24,7 @@ class EncoderLayer(nn.Module):
         self.mlp = MLP(config)
         self.layer_norm2 = nn.LayerNorm(self.embed_dim, eps=config.layer_norm_eps)
 
-    def __call__(self, x: mx.array, mask: Optional[mx.array] = None) -> mx.array:
+    def __call__(self, x: mx.array, mask: mx.array | None = None) -> mx.array:
         """Apply pre-norm attention and MLP residual blocks to ``x``."""
         r = self.self_attn(self.layer_norm1(x), mask)
         h = x + r
@@ -44,16 +43,16 @@ class Encoder(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        output_hidden_states: Optional[bool] = None,
-        mask: Optional[mx.array] = None,
+        output_hidden_states: bool | None = None,
+        mask: mx.array | None = None,
     ) -> tuple[mx.array, tuple[mx.array, ...] | None]:
         """Run every layer and optionally return the input and layer states."""
         encoder_states = (x,) if output_hidden_states else None
         h = x
-        for l in self.layers:
-            x = l(x, mask=mask)
+        for layer in self.layers:
+            x = layer(x, mask=mask)
             if encoder_states is not None:
-                encoder_states = encoder_states + (x,)
+                encoder_states = (*encoder_states, x)
 
             h = x
 
@@ -114,7 +113,7 @@ class SigLipVisionModel(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        output_hidden_states: Optional[bool] = None,
+        output_hidden_states: bool | None = None,
     ) -> tuple[mx.array, mx.array, tuple[mx.array, ...] | None]:
         """Encode pixels and return normalized features, patches and states."""
         x = self.embeddings(x)
@@ -141,7 +140,7 @@ class VisionModel(nn.Module):
         self.vision_model = SigLipVisionModel(config)
 
     def __call__(
-        self, x: mx.array, output_hidden_states: Optional[bool] = None
+        self, x: mx.array, output_hidden_states: bool | None = None
     ) -> tuple[mx.array, mx.array, tuple[mx.array, ...] | None]:
         """Encode images with the SigLIP tower.
 

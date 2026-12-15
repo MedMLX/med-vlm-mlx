@@ -1,7 +1,14 @@
 import mlx.core as mx
 
+
 @mx.compile
-def ensure_fused_sdpa(q, k, v, scale, mask=None):
+def ensure_fused_sdpa(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    scale: float,
+    mask: mx.array | str | None = None,
+) -> mx.array:
     fused_dims = (64, 80, 128)  # supported by MLX's fused SDPA kernel
     d = q.shape[-1]
     target = next((t for t in fused_dims if d <= t), d)

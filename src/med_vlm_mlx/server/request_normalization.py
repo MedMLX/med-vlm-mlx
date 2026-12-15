@@ -1,7 +1,5 @@
 """Normalize compatible API requests into server generation arguments."""
 
-from typing import List, Optional, Tuple
-
 from pydantic import BaseModel, TypeAdapter
 
 from med_vlm_mlx.contracts import JSONObject, JSONValue
@@ -22,13 +20,13 @@ from med_vlm_mlx.server.generation import (
 from med_vlm_mlx.server.runtime import runtime
 
 _JSON_VALUE = TypeAdapter(JSONValue)
-_LOGIT_BIAS = TypeAdapter(Optional[dict[int, float]])
+_LOGIT_BIAS = TypeAdapter(dict[int, float] | None)
 _RAW_LOGIT_BIAS = TypeAdapter(dict[str, float] | None)
-_OPTIONAL_FLOAT = TypeAdapter(Optional[float])
-_OPTIONAL_INT = TypeAdapter(Optional[int])
-_OPTIONAL_STRING = TypeAdapter(Optional[str])
-_OPTIONAL_BOOL = TypeAdapter(Optional[bool])
-_OPTIONAL_SIZE = TypeAdapter(Optional[tuple[int, int]])
+_OPTIONAL_FLOAT = TypeAdapter(float | None)
+_OPTIONAL_INT = TypeAdapter(int | None)
+_OPTIONAL_STRING = TypeAdapter(str | None)
+_OPTIONAL_BOOL = TypeAdapter(bool | None)
+_OPTIONAL_SIZE = TypeAdapter(tuple[int, int] | None)
 _FLOAT = TypeAdapter(float)
 _INT = TypeAdapter(int)
 _BOOL = TypeAdapter(bool)
@@ -61,9 +59,9 @@ def chat_message_to_prompt(message: JSONObject) -> JSONObject:
 
 
 def normalize_instruction_messages(
-    chat_messages: List[JSONObject],
-    instructions: Optional[str] = None,
-) -> Optional[str]:
+    chat_messages: list[JSONObject],
+    instructions: str | None = None,
+) -> str | None:
     """Move all system/developer content into one leading system message.
 
     Explicit ``instructions`` come first, followed by nonempty message content
@@ -113,7 +111,7 @@ def _request_field_or_default(
 
 def _reasoning_effort_enabled(
     effort: JSONValue,
-) -> Tuple[Optional[bool], Optional[str]]:
+) -> tuple[bool | None, str | None]:
     if effort is None:
         return None, None
     normalized = str(effort).strip().lower()
@@ -124,7 +122,7 @@ def _reasoning_effort_enabled(
 
 def _standard_reasoning_control(
     request: BaseModel,
-) -> Tuple[Optional[bool], Optional[str], bool]:
+) -> tuple[bool | None, str | None, bool]:
     """Normalize OpenAI reasoning fields into a thinking-mode decision."""
     if _request_field_is_set(request, "reasoning"):
         reasoning = as_plain_dict(getattr(request, "reasoning", None))

@@ -6,11 +6,10 @@ import argparse
 import json
 import math
 import sys
-
-from pydantic import TypeAdapter
 from typing import cast
 
 import mlx.core as mx
+from pydantic import TypeAdapter
 
 from med_vlm_mlx.contracts import ImageSource, JSONObject
 from med_vlm_mlx.generate.common import DEFAULT_MAX_TOKENS, DEFAULT_TEMPERATURE
@@ -60,7 +59,11 @@ def parse_arguments(argv: list[str] | None = None) -> GenerationCLIArguments:
     parser.add_argument("--image", nargs="+", help="Image paths or URLs.")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--prompt", nargs="+")
-    mode.add_argument("--chat-jsonl", action="store_true", help="Read tool turns from stdin and retain the model until EOF.")
+    mode.add_argument(
+        "--chat-jsonl",
+        action="store_true",
+        help="Read tool turns from stdin and retain the model until EOF.",
+    )
     parser.add_argument("--system", help="Optional system instruction.")
     parser.add_argument("--max-tokens", type=positive_int, default=DEFAULT_MAX_TOKENS)
     parser.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
@@ -136,7 +139,7 @@ def main() -> None:
                     top_k=args.top_k,
                     prefill_step_size=args.prefill_step_size,
                 )
-                print(json.dumps(result.message), flush=True)
+                print(json.dumps(result.message, allow_nan=False), flush=True)
         finally:
             session.close()
         return

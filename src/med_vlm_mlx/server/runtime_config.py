@@ -7,16 +7,10 @@ import json
 import logging
 import os
 import threading
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import (
-    Callable,
-    Dict,
-    Iterable,
-    List,
     Literal,
-    Optional,
-    Set,
-    Tuple,
     TypedDict,
     cast,
 )
@@ -63,15 +57,15 @@ class KnobRejection(TypedDict):
 _json_int = cast(Callable[[JSONValue], int], int)
 _json_float = cast(Callable[[JSONValue], float], float)
 
-TEXT_KINDS: Tuple[str, ...] = ("text_generation",)
+TEXT_KINDS: tuple[str, ...] = ("text_generation",)
 
 DEFAULT_TOKEN_QUEUE_TIMEOUT = 600.0
 
 logger = logging.getLogger("med_vlm_mlx.server")
 
 # name, type, default, reload kinds, allowed (None = free), help
-KNOBS: Tuple[
-    Tuple[str, KnobType, SettingValue, Tuple[str, ...], Optional[Tuple[str, ...]], str],
+KNOBS: tuple[
+    tuple[str, KnobType, SettingValue, tuple[str, ...], tuple[str, ...] | None, str],
     ...,
 ] = (
     (
@@ -124,7 +118,7 @@ KNOBS: Tuple[
     ),
 )
 
-_KNOB_SPEC: Dict[str, KnobSpec] = {
+_KNOB_SPEC: dict[str, KnobSpec] = {
     name: {
         "type": kind,
         "default": default,
@@ -137,12 +131,12 @@ _KNOB_SPEC: Dict[str, KnobSpec] = {
 
 # Knobs that are naturally live (applied per request) and must never trigger a
 # model reload, so they are excluded from the cache-key fingerprint.
-_LIVE_KNOBS: Tuple[str, ...] = ("max_kv_size", "token_queue_timeout")
+_LIVE_KNOBS: tuple[str, ...] = ("max_kv_size", "token_queue_timeout")
 
 
 def _env_float(
-    name: str, default: Optional[float], *, zero_is_none: bool = True
-) -> Optional[float]:
+    name: str, default: float | None, *, zero_is_none: bool = True
+) -> float | None:
     raw = os.environ.get(name)
     if raw is None or raw == "":
         return default
@@ -150,12 +144,12 @@ def _env_float(
     return default if zero_is_none and value == 0 else value
 
 
-def _env_int(name: str, default: Optional[int]) -> Optional[int]:
+def _env_int(name: str, default: int | None) -> int | None:
     raw = os.environ.get(name)
     return _json_int(raw) if raw else default
 
 
-def _env_token_queue_timeout() -> Optional[float]:
+def _env_token_queue_timeout() -> float | None:
     raw = os.environ.get("MLX_VLM_TOKEN_QUEUE_TIMEOUT", "")
     if raw == "":
         return DEFAULT_TOKEN_QUEUE_TIMEOUT
@@ -179,22 +173,22 @@ class RuntimeConfig:
     defaults so ``apply_changes(op="replace")`` can restore them.
     """
 
-    kv_bits: Optional[float] = None
-    kv_group_size: Optional[int] = None
-    quantized_kv_start: Optional[int] = None
-    max_kv_size: Optional[int] = None
-    token_queue_timeout: Optional[float] = DEFAULT_TOKEN_QUEUE_TIMEOUT
+    kv_bits: float | None = None
+    kv_group_size: int | None = None
+    quantized_kv_start: int | None = None
+    max_kv_size: int | None = None
+    token_queue_timeout: float | None = DEFAULT_TOKEN_QUEUE_TIMEOUT
     vision_cache_size: int = 20
 
     _lock: threading.Lock = field(
         default_factory=threading.Lock, repr=False, compare=False
     )
-    _env_defaults: Dict[str, SettingValue] = field(
+    _env_defaults: dict[str, SettingValue] = field(
         default_factory=dict[str, SettingValue], repr=False, compare=False
     )
 
     @classmethod
-    def from_env(cls) -> "RuntimeConfig":
+    def from_env(cls) -> RuntimeConfig:
         """Read settings from their environment variables.
 
         The resolved values also become the defaults restored by a later
@@ -211,7 +205,7 @@ class RuntimeConfig:
         cfg._env_defaults = {name: getattr(cfg, name) for name in _KNOB_SPEC}
         return cfg
 
-    def schema(self) -> List[KnobSchema]:
+    def schema(self) -> list[KnobSchema]:
         """Return each setting's type, default, allowed values and reload kinds."""
         return [
             {
@@ -225,14 +219,14 @@ class RuntimeConfig:
             for name, spec in _KNOB_SPEC.items()
         ]
 
-    def current(self) -> Dict[str, SettingValue]:
+    def current(self) -> dict[str, SettingValue]:
         """Return a snapshot of the current setting values."""
         with self._lock:
             return {name: getattr(self, name) for name in _KNOB_SPEC}
 
     def apply_changes(
         self, payload: JSONObject, op: str = "merge"
-    ) -> Tuple[Dict[str, SettingValue], List[KnobRejection]]:
+    ) -> tuple[dict[str, SettingValue], list[KnobRejection]]:
         """Apply requested settings and report accepted and rejected entries.
 
         ``op="replace"`` first restores the startup environment values. Unknown
@@ -248,9 +242,9 @@ class RuntimeConfig:
 
     def _apply_validated(
         self, payload: JSONObject
-    ) -> Tuple[Dict[str, SettingValue], List[KnobRejection]]:
-        applied: Dict[str, SettingValue] = {}
-        rejected: List[KnobRejection] = []
+    ) -> tuple[dict[str, SettingValue], list[KnobRejection]]:
+        applied: dict[str, SettingValue] = {}
+        rejected: list[KnobRejection] = []
         with self._lock:
             for name, raw in payload.items():
                 if name not in _KNOB_SPEC:
@@ -275,13 +269,11 @@ class RuntimeConfig:
     def _in_cache_key(self, name: str) -> bool:
         # Callers must hold self._lock. A knob outside the cache key cannot
         # change the fingerprint, so changing it never reloads a model.
-        if name in _LIVE_KNOBS:
-            return False
-        return True
+        return name not in _LIVE_KNOBS
 
-    def reload_kinds(self, applied: Dict[str, SettingValue]) -> Set[str]:
+    def reload_kinds(self, applied: dict[str, SettingValue]) -> set[str]:
         """Return the model kinds that must reload after ``applied`` changes."""
-        kinds: Set[str] = set()
+        kinds: set[str] = set()
         with self._lock:
             for name in applied:
                 if not self._in_cache_key(name):
@@ -289,14 +281,14 @@ class RuntimeConfig:
                 kinds.update(_KNOB_SPEC[name]["reload_kinds"])
         return kinds
 
-    def fingerprint(self, kinds: Optional[Iterable[str]] = None) -> str:
+    def fingerprint(self, kinds: Iterable[str] | None = None) -> str:
         """Hash the cache-affecting settings for ``kinds``, or for every kind.
 
         Settings applied live per request are excluded, so changing them never
         produces a new cache key.
         """
         kind_set = set(kinds) if kinds is not None else None
-        items: List[Tuple[str, SettingValue]] = []
+        items: list[tuple[str, SettingValue]] = []
         with self._lock:
             for name in _KNOB_SPEC:
                 if not self._in_cache_key(name):
@@ -306,12 +298,12 @@ class RuntimeConfig:
                     continue
                 value = getattr(self, name)
                 items.append((name, value))
-        blob = json.dumps(sorted(items), sort_keys=True).encode()
+        blob = json.dumps(sorted(items), sort_keys=True, allow_nan=False).encode()
         return hashlib.sha256(blob).hexdigest()
 
 
 def _coerce(
-    kind: str, raw: JSONValue, allowed: Optional[List[str]] = None
+    kind: str, raw: JSONValue, allowed: list[str] | None = None
 ) -> SettingValue:
     if kind == "bool":
         if isinstance(raw, bool):

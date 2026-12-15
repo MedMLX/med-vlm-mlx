@@ -10,7 +10,7 @@ step.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import List, Optional, cast
+from typing import cast
 
 import mlx.core as mx
 
@@ -101,9 +101,9 @@ def should_quantize_kv_layer(layer_idx: int, num_layers: int) -> bool:
 def create_causal_mask(
     N: int,
     offset: int = 0,
-    window_size: Optional[int] = None,
-    right_padding: Optional[mx.array] = None,
-    left_padding: Optional[mx.array] = None,
+    window_size: int | None = None,
+    right_padding: mx.array | None = None,
+    left_padding: mx.array | None = None,
 ) -> mx.array:
     """Build a causal mask of shape ``[N, offset + N]``.
 
@@ -128,7 +128,7 @@ def create_causal_mask(
 
 def make_prompt_cache(
     model: CacheModel,
-    max_kv_size: Optional[int] = None,
+    max_kv_size: int | None = None,
 ) -> list[CacheComponent]:
     """
     Construct the model's cache for use in generation.
@@ -157,7 +157,7 @@ def make_prompt_cache(
 
 
 def create_attention_mask(
-    N: int, offset: int, return_array: bool, window_size: Optional[int]
+    N: int, offset: int, return_array: bool, window_size: int | None
 ) -> mx.array | str | None:
     """Choose the mask form a cache forwards to an attention layer.
 
@@ -266,7 +266,6 @@ class QuantizedKVCache(BaseCache):
                 return mx.concatenate([x, new_x], axis=-2)
 
             if self.keys is not None:
-                assert self.values is not None
                 assert self.values is not None
                 if prev % self.step != 0:
                     self.keys = _map_packed(lambda x: x[..., :prev, :], self.keys)
@@ -644,7 +643,7 @@ class RotatingKVCache(BaseCache):
         raise NotImplementedError("RotatingKVCache Quantization NYI")
 
     def make_mask(
-        self, N: int, window_size: Optional[int] = None, return_array: bool = False
+        self, N: int, window_size: int | None = None, return_array: bool = False
     ):
         """Build the mask for ``N`` new tokens, unrolling a full window."""
         if N > 1:
@@ -662,10 +661,7 @@ class RotatingKVCache(BaseCache):
                 idx = self.position
                 if idx >= self.max_size:
                     idx = 0
-                if self.offset < self.max_size:
-                    mask_size = self.offset + 1
-                else:
-                    mask_size = self.max_size
+                mask_size = self.offset + 1 if self.offset < self.max_size else self.max_size
                 mask = mx.arange(mask_size) >= (mask_size - window_size)
                 mask = mx.roll(mask, idx + 1)
                 return mask
@@ -751,7 +747,7 @@ class BatchKVCache(_BatchLeftPaddedCache[mx.array]):
     left_padding: mx.array
     step = 256
 
-    def __init__(self, left_padding: List[int]):
+    def __init__(self, left_padding: list[int]):
         """
         The BatchKV cache expects inputs to be left-padded.
 
@@ -937,7 +933,7 @@ class BatchKVCache(_BatchLeftPaddedCache[mx.array]):
 
         keys = mx.zeros((B, H, max_length, Dk), dtype=dt)
         values = mx.zeros((B, H, max_length, Dv), dtype=dt)
-        for i, (p, c) in enumerate(zip(padding, caches)):
+        for i, (p, c) in enumerate(zip(padding, caches, strict=True)):
             if c.keys is None:
                 continue
             keys[i : i + 1, :, p : p + c.offset] = c.keys[..., : c.offset, :]
@@ -977,7 +973,7 @@ class BatchRotatingKVCache(BaseCache):
 
     step = 256
 
-    def __init__(self, max_size: int, left_padding: List[int]):
+    def __init__(self, max_size: int, left_padding: list[int]):
         """Create an empty batched rotating cache for left-padded rows."""
         self.keys: mx.array | None = None
         self.values: mx.array | None = None
@@ -1185,7 +1181,7 @@ class BatchRotatingKVCache(BaseCache):
         return self._offset
 
     def make_mask(
-        self, N: int, window_size: Optional[int] = None, return_array: bool = False
+        self, N: int, window_size: int | None = None, return_array: bool = False
     ) -> mx.array | str | None:
         """Build the four-dimensional mask for ``N`` new tokens.
 
@@ -1329,7 +1325,7 @@ class BatchRotatingKVCache(BaseCache):
 
         keys = mx.zeros((B, H, max_length, Dk), dtype=dt)
         values = mx.zeros((B, H, max_length, Dv), dtype=dt)
-        for i, (p, length, c) in enumerate(zip(padding, lengths, caches)):
+        for i, (p, length, c) in enumerate(zip(padding, lengths, caches, strict=True)):
             if c.keys is None or length == 0:
                 continue
             keys[i : i + 1, :, p : p + length] = c.temporal_order(c.keys)[
@@ -1382,7 +1378,7 @@ class BatchQuantizedKVCache(_BatchLeftPaddedCache[QuantizedTensor]):
 
     def __init__(
         self,
-        left_padding: List[int],
+        left_padding: list[int],
         group_size: int = 64,
         bits: int = 8,
     ):
@@ -1473,7 +1469,7 @@ class BatchQuantizedKVCache(_BatchLeftPaddedCache[QuantizedTensor]):
             self.left_padding -= min_lp
         self._has_left_padding = False if self.left_padding.shape[0] <= 1 else None
 
-    def extend(self, other: "BatchQuantizedKVCache"):
+    def extend(self, other: BatchQuantizedKVCache):
         """Concatenate *other* batch into this cache along the batch dim."""
         if self.keys is None and other.keys is None:
             self.left_padding = mx.concatenate([self.left_padding, other.left_padding])

@@ -3,16 +3,32 @@
 import json
 import re
 from pathlib import Path
+from typing import Protocol, cast
 
 import numpy as np
 from _medgemma_gemma4.image_processor import Gemma4ImageProcessor
 from transformers import ProcessorMixin
 from transformers.feature_extraction_utils import BatchFeature
+from transformers.image_utils import ImageInput
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
-from med_vlm_mlx.contracts import ProcessorValue, is_str_list, require_processed_inputs
+from med_vlm_mlx.contracts import (
+    InputTensor,
+    NumpyArray,
+    ProcessorValue,
+    is_str_list,
+    require_processed_inputs,
+)
 from med_vlm_mlx.models.base import load_chat_template, to_mlx
 from med_vlm_mlx.models.processing import load_tokenizer, tokenize_inputs
+
+
+class _Gemma4Tokenizer(Protocol):
+    chat_template: str | dict[str, str] | None
+    image_token: object
+    boi_token: object
+    eoi_token: object
+    image_token_id: object
 
 
 class Gemma4Processor(ProcessorMixin):
@@ -24,7 +40,8 @@ class Gemma4Processor(ProcessorMixin):
             path, {"trust_remote_code": False, "local_files_only": True}
         )
         load_chat_template(self.tokenizer, path)
-        self.chat_template = getattr(self.tokenizer, "chat_template")
+        tok = cast(_Gemma4Tokenizer, self.tokenizer)
+        self.chat_template = tok.chat_template
         config = json.loads((path / "processor_config.json").read_text())
         self.image_processor = Gemma4ImageProcessor(**config["image_processor"])
 
@@ -55,12 +72,13 @@ class Gemma4Processor(ProcessorMixin):
             return BatchFeature(
                 data=to_mlx(tokenize_inputs(self.tokenizer, prompts, args))
             )
-        pixels, counts = self.image_processor.preprocess(images)
-        marker = str(getattr(self.tokenizer, "image_token"))
+        pixels, counts = self.image_processor.preprocess(cast(ImageInput, images))
+        tok = cast(_Gemma4Tokenizer, self.tokenizer)
+        marker = str(tok.image_token)
         if sum(prompt.count(marker) for prompt in prompts) != len(counts):
             raise ValueError("Each supplied image requires one prompt placeholder")
         sequence = iter(
-            f"{getattr(self.tokenizer, 'boi_token')}{marker * n}{getattr(self.tokenizer, 'eoi_token')}"
+            f"{tok.boi_token}{marker * n}{tok.eoi_token}"
             for n in counts
         )
         expanded = [
@@ -70,8 +88,11 @@ class Gemma4Processor(ProcessorMixin):
         ids = result["input_ids"]
         if not isinstance(ids, np.ndarray):
             raise TypeError("Expected NumPy token IDs")
-        result["mm_token_type_ids"] = (
-            ids == getattr(self.tokenizer, "image_token_id")
-        ).astype(np.int32)
-        result.update(pixels)
+        result["mm_token_type_ids"] = (ids == tok.image_token_id).astype(np.int32)
+        for key, value in pixels.items():
+            result[key] = (
+                cast(list[InputTensor], value)
+                if isinstance(value, list)
+                else cast(NumpyArray, value)
+            )
         return BatchFeature(data=to_mlx(result))

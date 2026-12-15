@@ -6,7 +6,8 @@ parity with every upstream version.
 """
 
 import copy
-from typing import Callable, Optional, Protocol, Tuple, Union, runtime_checkable
+from collections.abc import Callable
+from typing import Protocol, runtime_checkable
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -23,8 +24,8 @@ QUANTIZATION_MODE_DEFAULTS = {
 
 
 def get_quantization_params(
-    group_size: Optional[int],
-    bits: Optional[int],
+    group_size: int | None,
+    bits: int | None,
     mode: str,
 ) -> QuantizationOptions:
     """Resolve mode defaults and fixed non-affine formats.
@@ -104,13 +105,11 @@ def _quantization_json(options: QuantizationOptions) -> JSONObject:
 def quantize_model(
     model: nn.Module,
     config: JSONObject,
-    group_size: Optional[int],
-    bits: Optional[int],
+    group_size: int | None,
+    bits: int | None,
     mode: str = "affine",
-    quant_predicate: Optional[
-        Callable[[str, nn.Module], Union[bool, QuantizationOptions]]
-    ] = None,
-) -> Tuple[nn.Module, JSONObject]:
+    quant_predicate: Callable[[str, nn.Module], bool | QuantizationOptions] | None = None,
+) -> tuple[nn.Module, JSONObject]:
     """
     Applies quantization to the model weights.
 

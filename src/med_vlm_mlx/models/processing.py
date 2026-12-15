@@ -21,8 +21,8 @@ class _Tokenize(Protocol):
     ) -> object: ...
 
 
-class _LoadTokenizer(Protocol):
-    def __call__(
+class _AutoTokenizerClass(Protocol):
+    def from_pretrained(
         self, path: str | Path, **kwargs: ProcessorValue
     ) -> PreTrainedTokenizerBase: ...
 
@@ -44,9 +44,7 @@ def load_tokenizer(
 ) -> PreTrainedTokenizerBase:
     """Load the verified AutoTokenizer interface with its concrete base contract."""
     # The installed factory accepts a checkpoint path plus tokenizer load kwargs.
-    return cast(_LoadTokenizer, getattr(AutoTokenizer, "from_pretrained"))(
-        path, **kwargs
-    )
+    return cast(_AutoTokenizerClass, AutoTokenizer).from_pretrained(path, **kwargs)
 
 
 type DecodeIds = int | list[int] | list[list[int]] | InputTensor

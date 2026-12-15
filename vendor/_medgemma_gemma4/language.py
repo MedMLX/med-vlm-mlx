@@ -1,10 +1,14 @@
+from collections.abc import Callable, Sequence
 from functools import lru_cache, partial
-from typing import List, Optional
+from typing import cast
 
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn import RMSNorm
 
+from _medgemma_gemma4.config import TextConfig
+from _medgemma_gemma4.rope import initialize_rope
+from med_vlm_mlx.contracts import JSONValue
 from med_vlm_mlx.models.base import (
     LanguageModelOutput,
     create_attention_mask,
@@ -17,12 +21,10 @@ from med_vlm_mlx.models.cache import (
     KVCache,
     RotatingKVCache,
 )
-from _medgemma_gemma4.rope import initialize_rope
-from _medgemma_gemma4.config import TextConfig
 
 
 @partial(mx.compile, shapeless=True)
-def geglu(gate, x):
+def geglu(gate: mx.array, x: mx.array) -> mx.array:
     return nn.gelu_approx(gate) * x
 
 
@@ -48,9 +50,13 @@ def _experts_combine(y: mx.array, top_k_weights: mx.array) -> mx.array:
 
 
 @lru_cache(maxsize=8)
-def _make_router_topk(top_k: int):
+def _make_router_topk(
+    top_k: int,
+) -> Callable[[mx.array, mx.array], tuple[mx.array, mx.array]]:
     @mx.compile
-    def _topk(expert_scores: mx.array, per_expert_scale: mx.array):
+    def _topk(
+        expert_scores: mx.array, per_expert_scale: mx.array
+    ) -> tuple[mx.array, mx.array]:
         top_k_indices = mx.argpartition(expert_scores, kth=-top_k, axis=-1)[..., -top_k:]
         top_k_indices = mx.stop_gradient(top_k_indices)
         top_k_weights = mx.take_along_axis(expert_scores, top_k_indices, axis=-1)
@@ -85,7 +91,7 @@ class RMSNormZeroShift(nn.Module):
 
 
 @partial(mx.compile, shapeless=True)
-def logit_softcap(softcap, x):
+def logit_softcap(softcap: float, x: mx.array) -> mx.array:
     return mx.tanh(x / softcap) * softcap
 
 
@@ -114,15 +120,19 @@ class Router(nn.Module):
 
     def __init__(self, config: TextConfig):
         super().__init__()
+        if config.num_experts is None or config.top_k_experts is None:
+            raise ValueError("Router requires num_experts and top_k_experts in TextConfig")
         self.config = config
+        self.num_experts = config.num_experts
+        self.top_k_experts = config.top_k_experts
         self.eps = config.rms_norm_eps
-        self.proj = nn.Linear(config.hidden_size, config.num_experts, bias=False)
+        self.proj = nn.Linear(config.hidden_size, self.num_experts, bias=False)
         self.scale = mx.ones((config.hidden_size,))
-        self.per_expert_scale = mx.ones((config.num_experts,))
+        self.per_expert_scale = mx.ones((self.num_experts,))
         self._root_size = config.hidden_size**-0.5
         self._scaled_weight_cache: tuple[mx.array, mx.array] | None = None
 
-    def __call__(self, x: mx.array):
+    def __call__(self, x: mx.array) -> tuple[mx.array, mx.array]:
         cached = self._scaled_weight_cache
         if cached is not None and cached[0] is self.scale:
             scaled_weight = cached[1]
@@ -131,7 +141,7 @@ class Router(nn.Module):
             self._scaled_weight_cache = (self.scale, scaled_weight)
         x = mx.fast.rms_norm(x, scaled_weight, self.eps)
         expert_scores = self.proj(x)
-        return _make_router_topk(self.config.top_k_experts)(
+        return _make_router_topk(self.top_k_experts)(
             expert_scores, self.per_expert_scale
         )
 
@@ -139,7 +149,7 @@ class Router(nn.Module):
 class GeGLU(nn.Module):
     """GELU-gated linear unit activation for SwitchGLU."""
 
-    def __call__(self, x, gate):
+    def __call__(self, x: mx.array, gate: mx.array) -> mx.array:
         return geglu(gate, x)
 
 
@@ -150,6 +160,10 @@ class Experts(nn.Module):
         super().__init__()
         from _medgemma_gemma4.experts import SwitchGLU
 
+        if config.num_experts is None or config.moe_intermediate_size is None:
+            raise ValueError(
+                "Experts requires num_experts and moe_intermediate_size in TextConfig"
+            )
         self.switch_glu = SwitchGLU(
             input_dims=config.hidden_size,
             hidden_dims=config.moe_intermediate_size,
@@ -175,6 +189,8 @@ class Attention(nn.Module):
         super().__init__()
         self.config = config
         self.layer_idx = layer_idx
+        if config.layer_types is None:
+            raise ValueError("Attention requires layer_types in TextConfig")
         self.layer_type = config.layer_types[layer_idx]
         self.is_sliding = self.layer_type == "sliding_attention"
         self.kv_shared_only = kv_shared_only
@@ -221,8 +237,15 @@ class Attention(nn.Module):
 
         # RoPE (with partial rotation support)
         layer_key = "sliding_attention" if self.is_sliding else "full_attention"
-        rope_params = config.rope_parameters.get(layer_key, {})
-        rope_theta = rope_params.get("rope_theta", 10000.0)
+        rope_params: dict[str, JSONValue] = (config.rope_parameters or {}).get(
+            layer_key, {}
+        )
+        raw_theta = rope_params.get("rope_theta", 10000.0)
+        rope_theta = (
+            float(raw_theta)
+            if isinstance(raw_theta, (int, float)) and not isinstance(raw_theta, bool)
+            else 10000.0
+        )
 
         self.rope = initialize_rope(
             dims=self.head_dim,
@@ -241,41 +264,44 @@ class Attention(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[KVCache | RotatingKVCache | BatchKVCache | BatchRotatingKVCache] = None,
-        shared_kv: Optional[tuple] = None,
-        offset: Optional[int | mx.array] = None,
-    ) -> mx.array:
+        mask: mx.array | str | None = None,
+        cache: KVCache | RotatingKVCache | BatchKVCache | BatchRotatingKVCache | None = None,
+        shared_kv: tuple[mx.array, mx.array] | None = None,
+        offset: int | mx.array | None = None,
+    ) -> tuple[mx.array, tuple[mx.array, mx.array], int | mx.array]:
         B, L, _ = x.shape
 
-        queries = self.q_proj(x).reshape(B, L, self.n_heads, self.head_dim)
+        queries = mx.reshape(self.q_proj(x), (B, L, self.n_heads, self.head_dim))
         queries = self.q_norm(queries)
 
         if shared_kv is not None:
             keys, values = shared_kv
+            resolved_offset: int | mx.array = 0 if offset is None else offset
         else:
-            keys = self.k_proj(x).reshape(B, L, self.n_kv_heads, self.head_dim)
+            keys = mx.reshape(self.k_proj(x), (B, L, self.n_kv_heads, self.head_dim))
 
             # k_eq_v: values from raw k_proj (before k_norm)
             if self.use_k_eq_v:
                 values = keys
             else:
-                values = self.v_proj(x).reshape(B, L, self.n_kv_heads, self.head_dim)
+                values = mx.reshape(
+                    self.v_proj(x), (B, L, self.n_kv_heads, self.head_dim)
+                )
 
-            offset = cache.offset if cache is not None else 0
+            resolved_offset = cache.offset if cache is not None else 0
 
             keys = self.k_norm(keys)
-            keys = keys.transpose(0, 2, 1, 3)
-            keys = self.rope(keys, offset=offset)
+            keys = mx.transpose(keys, (0, 2, 1, 3))
+            keys = self.rope(keys, offset=resolved_offset)
 
             values = self.v_norm(values)
-            values = values.transpose(0, 2, 1, 3)
+            values = mx.transpose(values, (0, 2, 1, 3))
 
             if cache is not None:
                 keys, values = cache.update_and_fetch(keys, values)
 
-        queries = queries.transpose(0, 2, 1, 3)
-        queries = self.rope(queries, offset=offset)
+        queries = mx.transpose(queries, (0, 2, 1, 3))
+        queries = self.rope(queries, offset=resolved_offset)
 
         window_size = (
             self.config.sliding_window
@@ -291,9 +317,9 @@ class Attention(nn.Module):
             mask=mask,
             window_size=window_size,
         )
-        output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
+        output = mx.reshape(mx.transpose(output, (0, 2, 1, 3)), (B, L, -1))
 
-        return self.o_proj(output), (keys, values), offset
+        return self.o_proj(output), (keys, values), resolved_offset
 
 
 class DecoderLayer(nn.Module):
@@ -306,6 +332,8 @@ class DecoderLayer(nn.Module):
         super().__init__()
         self.config = config
         self.layer_idx = layer_idx
+        if config.layer_types is None:
+            raise ValueError("DecoderLayer requires layer_types in TextConfig")
         self.layer_type = config.layer_types[layer_idx]
         self.self_attn = Attention(config, layer_idx, kv_shared_only=kv_shared_only)
         self.mlp = MLP(config, layer_idx)
@@ -360,12 +388,12 @@ class DecoderLayer(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        mask: Optional[mx.array] = None,
-        cache: Optional[KVCache | RotatingKVCache | BatchKVCache | BatchRotatingKVCache] = None,
-        per_layer_input: Optional[mx.array] = None,
-        shared_kv: Optional[tuple] = None,
-        offset: Optional[int | mx.array] = None,
-    ) -> mx.array:
+        mask: mx.array | str | None = None,
+        cache: KVCache | RotatingKVCache | BatchKVCache | BatchRotatingKVCache | None = None,
+        per_layer_input: mx.array | None = None,
+        shared_kv: tuple[mx.array, mx.array] | None = None,
+        offset: int | mx.array | None = None,
+    ) -> tuple[mx.array, tuple[mx.array, mx.array], int | mx.array]:
         residual = x
 
         h = self.input_layernorm(x)
@@ -402,7 +430,7 @@ class DecoderLayer(nn.Module):
             and self.post_per_layer_input_norm is not None
             and per_layer_input is not None
         )
-        if not has_pli and self.layer_scalar is not None:
+        if not has_pli:
             return (
                 _post_norm_residual_scale(
                     residual,
@@ -422,31 +450,25 @@ class DecoderLayer(nn.Module):
             self.post_feedforward_layernorm.eps,
         )
 
-        # Per-layer input gating
-        if has_pli:
+        if (
+            self.per_layer_input_gate is not None
+            and self.per_layer_projection is not None
+            and self.post_per_layer_input_norm is not None
+            and per_layer_input is not None
+        ):
             residual = h
             gate = geglu(self.per_layer_input_gate(h), per_layer_input)
             gate = self.per_layer_projection(gate)
-            if self.layer_scalar is not None:
-                h = _post_norm_residual_scale(
-                    residual,
-                    gate,
-                    self.post_per_layer_input_norm.weight,
-                    self.post_per_layer_input_norm.eps,
-                    self.layer_scalar,
-                )
-                return h, shared_kv, offset
-            h = _post_norm_residual(
+            h = _post_norm_residual_scale(
                 residual,
                 gate,
                 self.post_per_layer_input_norm.weight,
                 self.post_per_layer_input_norm.eps,
+                self.layer_scalar,
             )
+            return h, shared_kv, offset
 
-        if self.layer_scalar is not None:
-            h = h * self.layer_scalar
-
-        return h, shared_kv, offset
+        return h * self.layer_scalar, shared_kv, offset
 
 
 class Gemma4TextModel(nn.Module):
@@ -476,12 +498,12 @@ class Gemma4TextModel(nn.Module):
         self.first_kv_shared_layer_idx = first_kv_shared
         self.previous_kvs = list(range(len(self.layers)))
         if num_kv_shared > 0:
-            N = len(self.layers)
-            M = N - num_kv_shared
-            kvs_by_type = {}
-            for i in range(M):
+            n_layers = len(self.layers)
+            shared_start = n_layers - num_kv_shared
+            kvs_by_type: dict[str, int] = {}
+            for i in range(shared_start):
                 kvs_by_type[self.layers[i].layer_type] = i
-            for j in range(M, N):
+            for j in range(shared_start, n_layers):
                 self.previous_kvs[j] = kvs_by_type[self.layers[j].layer_type]
 
         # Per-layer input embeddings (2B/4B models)
@@ -510,6 +532,8 @@ class Gemma4TextModel(nn.Module):
             self.per_layer_projection_norm = None
 
     def get_per_layer_inputs(self, input_ids: mx.array) -> mx.array:
+        assert self.embed_tokens_per_layer is not None
+        assert self.embed_tokens_per_layer_scale is not None
         result = self.embed_tokens_per_layer(input_ids)
         result = result * self.embed_tokens_per_layer_scale
         return result.reshape(
@@ -521,8 +545,12 @@ class Gemma4TextModel(nn.Module):
     def project_per_layer_inputs(
         self,
         inputs_embeds: mx.array,
-        per_layer_inputs: Optional[mx.array] = None,
+        per_layer_inputs: mx.array | None = None,
     ) -> mx.array:
+        assert self.per_layer_model_projection is not None
+        assert self.per_layer_projection_scale is not None
+        assert self.per_layer_projection_norm is not None
+        assert self.per_layer_input_scale is not None
         per_layer_projection = self.per_layer_model_projection(inputs_embeds)
         per_layer_projection = per_layer_projection * self.per_layer_projection_scale
         per_layer_projection = per_layer_projection.reshape(
@@ -553,7 +581,7 @@ class Gemma4TextModel(nn.Module):
     def _apply_blockwise_bidirectional_overlay(
         self,
         base_mask: mx.array,
-        mm_token_type_ids: mx.array,
+        mm_token_type_ids: mx.array | None,
     ) -> mx.array:
         if mm_token_type_ids is None:
             return base_mask
@@ -568,13 +596,23 @@ class Gemma4TextModel(nn.Module):
         same_block = (q_blocks != -1) & (q_blocks == k_blocks)
         return base_mask | mx.expand_dims(same_block, 1)
 
-    def _make_masks(self, h, cache, mm_token_type_ids: Optional[mx.array] = None):
+    def _make_masks(
+        self,
+        h: mx.array,
+        cache: Sequence[KVCache | RotatingKVCache | BatchKVCache | BatchRotatingKVCache | None],
+        mm_token_type_ids: mx.array | None = None,
+    ) -> list[mx.array | str | None]:
         """Create attention masks, deduplicated by layer type."""
-        mask = {}
-        masks = []
+        mask: dict[str, mx.array | str | None] = {}
+        masks: list[mx.array | str | None] = []
         has_visual_tokens = (
             mm_token_type_ids is not None
-            and int(mx.sum((mm_token_type_ids == 1) | (mm_token_type_ids == 2)).item())
+            and int(
+                cast(
+                    int,
+                    mx.sum((mm_token_type_ids == 1) | (mm_token_type_ids == 2)).item(),
+                )
+            )
             > 0
         )
         # Audio spans are sequential; keep mixed image+audio prompts causal to
@@ -585,9 +623,9 @@ class Gemma4TextModel(nn.Module):
             and has_visual_tokens
             and h.shape[1] > 1
         )
-        for l, c in zip(self.layers, cache):
-            if l.layer_type not in mask:
-                if l.layer_type == "full_attention":
+        for layer, c in zip(self.layers, cache, strict=True):
+            if layer.layer_type not in mask:
+                if layer.layer_type == "full_attention":
                     # Full attention can use MLX's causal mask even when
                     # prefilling against an existing KV prefix. Only materialize
                     # a mask for batch left-padding or the Gemma 4 vision
@@ -599,7 +637,7 @@ class Gemma4TextModel(nn.Module):
                     mask["full_attention"] = create_attention_mask(
                         h, c, return_array=return_array
                     )
-                elif l.layer_type == "sliding_attention":
+                elif layer.layer_type == "sliding_attention":
                     if (
                         not use_bidirectional_vision
                         and h.shape[1] > 1
@@ -619,7 +657,7 @@ class Gemma4TextModel(nn.Module):
                             (
                                 h.shape[1] > 1
                                 and c is not None
-                                and int(mx.max(mx.array(c.offset)).item()) > 0
+                                and int(cast(int, mx.max(mx.array(c.offset)).item())) > 0
                             )
                             or use_bidirectional_vision
                             or h.shape[1] > self.window_size
@@ -629,43 +667,45 @@ class Gemma4TextModel(nn.Module):
                         )
                 if (
                     use_bidirectional_vision
-                    and isinstance(mask[l.layer_type], str)
-                    and mask[l.layer_type] == "causal"
+                    and isinstance(mask[layer.layer_type], str)
+                    and mask[layer.layer_type] == "causal"
                 ):
                     window = (
                         self.window_size
-                        if l.layer_type == "sliding_attention"
+                        if layer.layer_type == "sliding_attention"
                         else None
                     )
-                    mask[l.layer_type] = create_causal_mask(
+                    mask[layer.layer_type] = create_causal_mask(
                         h.shape[1], window_size=window
                     )
-                if use_bidirectional_vision and isinstance(
-                    mask[l.layer_type], mx.array
-                ):
-                    mask[l.layer_type] = self._apply_blockwise_bidirectional_overlay(
-                        mask[l.layer_type],
+                layer_mask = mask[layer.layer_type]
+                if use_bidirectional_vision and isinstance(layer_mask, mx.array):
+                    mask[layer.layer_type] = self._apply_blockwise_bidirectional_overlay(
+                        layer_mask,
                         mm_token_type_ids,
                     )
-            masks.append(mask[l.layer_type])
+            masks.append(mask[layer.layer_type])
         return masks
 
     def __call__(
         self,
-        inputs: mx.array = None,
-        inputs_embeds: Optional[mx.array] = None,
-        mask: Optional[mx.array] = None,
-        cache=None,
-        per_layer_inputs: Optional[mx.array] = None,
-        mm_token_type_ids: Optional[mx.array] = None,
-        token_type_ids: Optional[mx.array] = None,
-        capture_layer_ids: Optional[List[int]] = None,
-        hidden_sink: Optional[list] = None,
-        shared_kv_sink: Optional[dict] = None,
-        logits_to_keep: Optional[int] = None,
-        **kwargs,
-    ):
+        inputs: mx.array | None = None,
+        inputs_embeds: mx.array | None = None,
+        mask: mx.array | None = None,
+        cache: (
+            Sequence[
+                KVCache | RotatingKVCache | BatchKVCache | BatchRotatingKVCache | None
+            ]
+            | None
+        ) = None,
+        per_layer_inputs: mx.array | None = None,
+        mm_token_type_ids: mx.array | None = None,
+        token_type_ids: mx.array | None = None,
+        logits_to_keep: int | None = None,
+    ) -> mx.array:
         if inputs_embeds is None:
+            if inputs is None:
+                raise ValueError("Gemma4TextModel requires inputs or inputs_embeds")
             h = self.embed_tokens(inputs)
             h = h * self.embed_scale
         else:
@@ -693,45 +733,44 @@ class Gemma4TextModel(nn.Module):
                 per_layer_inputs = self.project_per_layer_inputs(h, per_layer_inputs)
 
         # Build cache + masks
+        resolved_cache: list[
+            KVCache | RotatingKVCache | BatchKVCache | BatchRotatingKVCache | None
+        ]
         if cache is None:
-            cache = [None] * len(self.layers)
+            resolved_cache = [None] * len(self.layers)
         else:
-            cache = cache + [None] * (len(self.layers) - len(cache))
+            resolved_cache = [*cache, *([None] * (len(self.layers) - len(cache)))]
 
         if mask is None:
             if mm_token_type_ids is None:
                 mm_token_type_ids = token_type_ids
-            masks = self._make_masks(h, cache, mm_token_type_ids)
+            masks = self._make_masks(h, resolved_cache, mm_token_type_ids)
         else:
             masks = [mask] * len(self.layers)
 
         # Forward through layers
+        layer_inputs: list[mx.array | None]
         if per_layer_inputs is not None:
-            per_layer_inputs = [
+            layer_inputs = [
                 per_layer_inputs[:, :, i, :] for i, _ in enumerate(self.layers)
             ]
         else:
-            per_layer_inputs = [None] * len(self.layers)
+            layer_inputs = [None] * len(self.layers)
 
-        capture_set = set(capture_layer_ids) if capture_layer_ids else set()
         keep = int(logits_to_keep) if logits_to_keep else 0
         trim_before_layer = self.first_kv_shared_layer_idx
-        if hidden_sink is not None:
-            if capture_set:
-                trim_before_layer = max(trim_before_layer, max(capture_set) + 1)
-            else:
-                # return_hidden without explicit capture ids records the final
-                # decoder output, whose historical full-width shape is public.
-                trim_before_layer = len(self.layers)
         trimmed_prefix = 0
-        intermediates = [(None, None)] * len(self.layers)
+        intermediates: list[tuple[tuple[mx.array, mx.array] | None, int | mx.array | None]] = [
+            (None, None)
+        ] * len(self.layers)
         for idx, (layer, c, m, prev_idx, pli) in enumerate(
             zip(
                 self.layers,
-                cache,
+                resolved_cache,
                 masks,
                 self.previous_kvs,
-                per_layer_inputs,
+                layer_inputs,
+                strict=True,
             )
         ):
             if 0 < keep < h.shape[1] and idx == trim_before_layer:
@@ -742,31 +781,12 @@ class Gemma4TextModel(nn.Module):
             if isinstance(m, mx.array) and m.shape[-2] != h.shape[1]:
                 m = m[..., -h.shape[1] :, :]
             kvs, offset = intermediates[prev_idx]
-            if trimmed_prefix:
+            if trimmed_prefix and offset is not None:
                 offset = offset + trimmed_prefix
-            h, kvs, offset = layer(
+            h, next_kvs, next_offset = layer(
                 h, m, c, per_layer_input=pli, shared_kv=kvs, offset=offset
             )
-            intermediates[idx] = (kvs, offset)
-            if hidden_sink is not None and idx in capture_set:
-                hidden_sink.append(h)
-
-        if shared_kv_sink is not None:
-            for idx, layer in enumerate(self.layers):
-                kvs, _ = intermediates[idx]
-                if kvs is not None:
-                    shared_kv_sink[layer.layer_type] = kvs
-
-        # Match HF's `_can_record_outputs={"hidden_states": Gemma4TextDecoderLayer}`
-        # — the recorded value is the LAST decoder layer's output, captured
-        # BEFORE the final RMSNorm. Speculative verification can reuse this
-        # hidden for deferred logits; MTP drafters normalize it via
-        # LanguageModel.speculative_draft_hidden before consuming it.
-        if hidden_sink is not None and not capture_set:
-            hidden_sink.append(h)
-
-        if kwargs.pop("skip_final_norm", False):
-            return h
+            intermediates[idx] = (next_kvs, next_offset)
 
         h = self.norm(h)
 
@@ -790,73 +810,59 @@ class LanguageModel(nn.Module):
     def chunked_prefill_policy(
         self,
         *,
-        input_ids=None,
-        inputs_embeds=None,
-        prompt_cache=None,
-        draft_model=None,
-        draft_kind=None,
-        prefill_kwargs=None,
+        input_ids: mx.array | None = None,
+        inputs_embeds: mx.array | None = None,
+        prompt_cache: object = None,
+        prefill_kwargs: dict[str, object] | None = None,
     ) -> bool:
         del input_ids, inputs_embeds, prompt_cache
-        prefill_kwargs = prefill_kwargs or {}
+        resolved_kwargs = prefill_kwargs or {}
         if getattr(self, "no_chunked_prefill", False):
             return False
 
-        token_types = prefill_kwargs.get("mm_token_type_ids", None)
+        token_types = resolved_kwargs.get("mm_token_type_ids")
         if token_types is None:
-            token_types = prefill_kwargs.get("token_type_ids", None)
+            token_types = resolved_kwargs.get("token_type_ids")
         if (
             getattr(self.config, "use_bidirectional_attention", None) == "vision"
-            and token_types is not None
+            and isinstance(token_types, mx.array)
         ):
-            has_visual = int(mx.sum((token_types == 1) | (token_types == 2)).item()) > 0
-            has_audio = int(mx.sum(token_types == 3).item()) > 0
+            has_visual = (
+                int(cast(int, mx.sum((token_types == 1) | (token_types == 2)).item()))
+                > 0
+            )
+            has_audio = int(cast(int, mx.sum(token_types == 3).item())) > 0
             if has_visual and not has_audio:
                 return False
-
-        if draft_model is not None:
-            return (
-                draft_kind == "mtp"
-                and bool(prefill_kwargs.get("return_hidden", False))
-                and bool(prefill_kwargs.get("return_shared_kv", False))
-            )
 
         return True
 
     def __call__(
         self,
-        inputs: mx.array = None,
-        inputs_embeds: Optional[mx.array] = None,
-        mask: Optional[mx.array] = None,
-        cache=None,
-        per_layer_inputs: Optional[mx.array] = None,
-        capture_layer_ids: Optional[List[int]] = None,
-        **kwargs,
-    ):
-        hidden_sink: Optional[list] = (
-            []
-            if capture_layer_ids is not None or kwargs.pop("return_hidden", False)
-            else None
-        )
-        shared_kv_sink: Optional[dict] = (
-            {} if kwargs.pop("return_shared_kv", False) else None
-        )
-        # Allow callers to pass pre-allocated sinks directly.
-        hidden_sink = kwargs.pop("hidden_sink", hidden_sink)
-        shared_kv_sink = kwargs.pop("shared_kv_sink", shared_kv_sink)
-        logits_to_keep = kwargs.pop("logits_to_keep", None)
-
+        inputs: mx.array | None = None,
+        inputs_embeds: mx.array | None = None,
+        mask: mx.array | None = None,
+        cache: (
+            Sequence[
+                KVCache | RotatingKVCache | BatchKVCache | BatchRotatingKVCache | None
+            ]
+            | None
+        ) = None,
+        per_layer_inputs: mx.array | None = None,
+        *,
+        mm_token_type_ids: mx.array | None = None,
+        token_type_ids: mx.array | None = None,
+        logits_to_keep: int | None = None,
+    ) -> LanguageModelOutput:
         out = self.model(
             inputs,
             inputs_embeds=inputs_embeds,
             mask=mask,
             cache=cache,
             per_layer_inputs=per_layer_inputs,
-            capture_layer_ids=capture_layer_ids,
-            hidden_sink=hidden_sink,
-            shared_kv_sink=shared_kv_sink,
+            mm_token_type_ids=mm_token_type_ids,
+            token_type_ids=token_type_ids,
             logits_to_keep=logits_to_keep,
-            **kwargs,
         )
         if logits_to_keep:
             out = out[:, -int(logits_to_keep) :, :]
@@ -865,8 +871,8 @@ class LanguageModel(nn.Module):
             logits=out,
         )
 
-    def sanitize(self, weights):
-        sanitized = {}
+    def sanitize(self, weights: dict[str, mx.array]) -> dict[str, mx.array]:
+        sanitized: dict[str, mx.array] = {}
         for k, v in weights.items():
             if "self_attn.rotary_emb" in k:
                 continue
@@ -874,9 +880,8 @@ class LanguageModel(nn.Module):
                 continue
             if any(
                 s in k for s in ["input_max", "input_min", "output_max", "output_min"]
-            ):
-                if "vision_tower" not in k and "audio_tower" not in k:
-                    continue
+            ) and ("vision_tower" not in k and "audio_tower" not in k):
+                continue
             sanitized[k] = v
         return sanitized
 
@@ -903,20 +908,22 @@ class LanguageModel(nn.Module):
         return parts[2] in {"k_proj", "v_proj", "k_norm", "v_norm"}
 
     @property
-    def layers(self):
+    def layers(self) -> list[DecoderLayer]:
         return self.model.layers
 
     @property
-    def head_dim(self):
+    def head_dim(self) -> int:
         return self.config.head_dim
 
     @property
-    def n_kv_heads(self):
+    def n_kv_heads(self) -> int:
         return self.config.num_key_value_heads
 
     @property
-    def quant_predicate(self):
-        def predicate(path, m):
+    def quant_predicate(
+        self,
+    ) -> Callable[[str, nn.Module], bool | dict[str, int]]:
+        def predicate(path: str, m: nn.Module) -> bool | dict[str, int]:
             if not hasattr(m, "to_quantized"):
                 return False
             if "router" in path:
@@ -925,11 +932,10 @@ class LanguageModel(nn.Module):
 
         return predicate
 
-    def make_cache(self):
-        caches = []
-        for layer_type in self.config.layer_types[
-            : self.model.first_kv_shared_layer_idx
-        ]:
+    def make_cache(self) -> list[KVCache | RotatingKVCache]:
+        caches: list[KVCache | RotatingKVCache] = []
+        layer_types = self.config.layer_types or []
+        for layer_type in layer_types[: self.model.first_kv_shared_layer_idx]:
             if layer_type == "full_attention":
                 caches.append(KVCache())
             else:

@@ -3,8 +3,9 @@
 import argparse
 import glob
 import shutil
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable, Optional, Protocol, Union, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -49,7 +50,7 @@ QUANT_RECIPES = [
 
 def mixed_quant_predicate_builder(
     recipe: str, model: nn.Module
-) -> Callable[[str, nn.Module], Union[bool, QuantizationOptions]]:
+) -> Callable[[str, nn.Module], bool | QuantizationOptions]:
     """Build a mixed-bit quantization predicate for a named recipe.
 
     Recipes pair ``(low_bits, high_bits)`` at group size 64. Multimodal modules,
@@ -93,8 +94,8 @@ def mixed_quant_predicate_builder(
     def mixed_quant_predicate(
         path: str,
         module: nn.Module,
-    ) -> Union[bool, QuantizationOptions]:
-        """Implements mixed quantization predicates with similar choices to, for example, llama.cpp's Q4_K_M.
+    ) -> bool | QuantizationOptions:
+        """Implements mixed quantization predicates matching llama.cpp Q4_K_M choices.
         Ref: https://github.com/ggerganov/llama.cpp/blob/917786f43d0f29b7c77a0c56767c0fa4df68b1c5/src/llama.cpp#L5265
         By Alex Barron: https://gist.github.com/barronalex/84addb8078be21969f1690c1454855f3
         """
@@ -220,11 +221,11 @@ def convert(
     q_group_size: int | None = 64,
     q_bits: int | None = 4,
     q_mode: str = "affine",
-    dtype: Optional[str] = None,
+    dtype: str | None = None,
     upload_repo: str | None = None,
-    revision: Optional[str] = None,
+    revision: str | None = None,
     dequantize: bool = False,
-    quant_predicate: Optional[str] = None,
+    quant_predicate: str | None = None,
 ):
     """Convert a supported checkpoint to an MLX directory, optionally quantizing.
 
@@ -359,14 +360,17 @@ def configure_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--dtype",
-        help="Type to save the parameter. Defaults to config.json's `torch_dtype` or the current model weights dtype",
+        help=(
+            "Type to save the parameter. Defaults to config.json's `torch_dtype` "
+            "or the current model weights dtype"
+        ),
         type=str,
         choices=MODEL_CONVERSION_DTYPES,
         default=None,
     )
     parser.add_argument(
         "--quant-predicate",
-        help=f"Mixed-bit quantization recipe.",
+        help="Mixed-bit quantization recipe.",
         choices=QUANT_RECIPES,
         type=str,
         required=False,

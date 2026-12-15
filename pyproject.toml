@@ -97,13 +97,10 @@ constraint-dependencies = ["filelock>=4.2.1",
     "setuptools>=84.1.0", "urllib3>=2.8.0",
 ]
 
-[tool.uv.sources]
-medmlx-core = { git = "https://github.com/MedMLX/medmlx.git", rev = "b74877ed8c49b0afba1fb8ff9886a1dd0138b2e3", subdirectory = "packages/core" }
-
 [tool.pyright]
 extraPaths = ["vendor", "src", "tests"]
-# Directory coverage also checks newly added first-party modules.
-include = ["src", "tests", "typings"]
+# Directory coverage checks all first-party and packaged vendor modules.
+include = ["src", "tests", "typings", "vendor"]
 pythonVersion = "3.13"
 stubPath = "typings"
 pythonPlatform = "Darwin"
@@ -112,13 +109,14 @@ enableTypeIgnoreComments = false
 reportUnnecessaryTypeIgnoreComment = "error"
 
 [tool.ruff]
+line-length = 100
 target-version = "py313"
 
 [tool.isort]
 profile = "black"
 
 [tool.ruff.lint]
-select = ["TID251", "TID252", "ANN401"]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "TID251", "TID252", "ANN401"]
 
 [tool.ruff.lint.flake8-tidy-imports]
 ban-relative-imports = "all"

@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Optional
-
 from med_vlm_mlx.contracts import KVQuantConfig
 
 
 def kv_quant_config(
-    kv_bits: Optional[float], kv_group_size: int = 64
-) -> Optional[KVQuantConfig]:
+    kv_bits: float | None, kv_group_size: int = 64
+) -> KVQuantConfig | None:
     """Validate uniform KV quantization settings for ``mx.quantize`` caches.
 
     ``kv_bits=None`` disables KV quantization. Fractional bit widths raise

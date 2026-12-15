@@ -1,15 +1,16 @@
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
 
+from med_vlm_mlx.contracts import JSONValue
 from med_vlm_mlx.models.base import BaseModelConfig
 
 
 def global_attention_from_per_layer_config(
-    per_layer_config: Optional[Dict],
-    layer_types: List[str],
+    per_layer_config: Mapping[str | int, Mapping[str, int]] | None,
+    layer_types: list[str],
     head_dim: int,
     num_key_value_heads: int,
-) -> Tuple[Optional[int], Optional[int]]:
+) -> tuple[int | None, int | None]:
     """The full-attention layers' head size and KV heads from `per_layer_config`.
 
     transformers 5.15+ writes these as `per_layer_config` (`{layer index:
@@ -22,7 +23,7 @@ def global_attention_from_per_layer_config(
     """
     if per_layer_config is None:
         return None, None
-    layer_overrides = {}
+    layer_overrides: dict[int, Mapping[str, int]] = {}
     for index, overrides in per_layer_config.items():
         layer = int(index)
         if not 0 <= layer < len(layer_types) or layer_types[layer] != "full_attention":
@@ -34,7 +35,8 @@ def global_attention_from_per_layer_config(
         if unknown:
             raise ValueError(f"per_layer_config has unsupported keys {sorted(unknown)}")
         layer_overrides[layer] = overrides
-    head_dims, kv_heads = set(), set()
+    head_dims: set[int] = set()
+    kv_heads: set[int] = set()
     for layer, layer_type in enumerate(layer_types):
         if layer_type != "full_attention":
             continue
@@ -49,9 +51,11 @@ def global_attention_from_per_layer_config(
     return next(iter(head_dims), None), next(iter(kv_heads), None)
 
 
-def apply_per_layer_config(config) -> None:
+def apply_per_layer_config(config: "TextConfig") -> None:
     """Set `global_head_dim` and `num_global_key_value_heads` from
     `config.per_layer_config`, if it has one."""
+    if config.layer_types is None:
+        return
     head_dim, kv_heads = global_attention_from_per_layer_config(
         config.per_layer_config,
         config.layer_types,
@@ -80,8 +84,8 @@ class VisionConfig(BaseModelConfig):
     attention_bias: bool = False
     attention_dropout: float = 0.0
     use_bidirectional_attention: str = "vision"
-    layer_types: Optional[List[str]] = None
-    rope_parameters: Optional[Dict] = None
+    layer_types: list[str] | None = None
+    rope_parameters: dict[str, JSONValue] | None = None
     default_output_length: int = 280
     patch_size: int = 16
     position_embedding_size: int = 10240
@@ -89,7 +93,7 @@ class VisionConfig(BaseModelConfig):
     use_clipped_linears: bool = False
     standardize: bool = False
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.layer_types is None:
             self.layer_types = ["full_attention"] * self.num_hidden_layers
         if self.rope_parameters is None:
@@ -110,14 +114,14 @@ class TextConfig(BaseModelConfig):
     vocab_size: int = 262144
     vocab_size_per_layer_input: int = 262144
     num_key_value_heads: int = 1
-    num_global_key_value_heads: Optional[int] = None
+    num_global_key_value_heads: int | None = None
     num_kv_shared_layers: int = 20
     pad_token_id: int = 0
     hidden_activation: str = "gelu_pytorch_tanh"
     hidden_size_per_layer_input: int = 256
     rope_traditional: bool = False
     partial_rotary_factor: float = 1.0
-    rope_parameters: Optional[Dict] = None
+    rope_parameters: dict[str, dict[str, JSONValue]] | None = None
     sliding_window: int = 512
     sliding_window_pattern: int = 5
     _sliding_window_pattern: int = 5
@@ -125,20 +129,19 @@ class TextConfig(BaseModelConfig):
     attention_bias: bool = False
     attention_dropout: float = 0.0
     attention_k_eq_v: bool = False
-    use_bidirectional_attention: Optional[str] = None
+    use_bidirectional_attention: str | None = None
     final_logit_softcapping: float = 30.0
     use_double_wide_mlp: bool = True
     enable_moe_block: bool = False
     use_second_mlp_block: bool = False
-    exact_speculative_verify: bool = False
-    num_experts: Optional[int] = None
-    top_k_experts: Optional[int] = None
-    moe_intermediate_size: Optional[int] = None
-    layer_types: Optional[List[str]] = None
+    num_experts: int | None = None
+    top_k_experts: int | None = None
+    moe_intermediate_size: int | None = None
+    layer_types: list[str] | None = None
     tie_word_embeddings: bool = True
-    per_layer_config: Optional[Dict] = None
+    per_layer_config: Mapping[str | int, Mapping[str, int]] | None = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.rope_parameters is None:
             self.rope_parameters = {
                 "full_attention": {
@@ -175,7 +178,7 @@ class ModelConfig(BaseModelConfig):
 
     image_token_id: int = 258880
     audio_token_id: int = 258881
-    video_token_id: Optional[int] = None
+    video_token_id: int | None = None
     boi_token_id: int = 255999
     eoi_token_id: int = 258882
     boa_token_id: int = 256000
@@ -186,6 +189,6 @@ class ModelConfig(BaseModelConfig):
     vision_soft_tokens_per_video_frame: int = 70
     audio_soft_tokens_per_image: int = 750
     audio_ms_per_token: int = 40
-    eos_token_id: Optional[List[int]] = None
+    eos_token_id: list[int] | None = None
     tie_word_embeddings: bool = True
     initializer_range: float = 0.02

@@ -3,11 +3,16 @@
 """Samplers and logits processors shared by generation paths."""
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from functools import partial
-from typing import Callable, Dict, Optional, cast
+from typing import Protocol, cast
 
 import mlx.core as mx
+
+
+class _ArrayAtUpdater(Protocol):
+    def add(self, value: mx.array) -> mx.array: ...
+    def subtract(self, value: float) -> mx.array: ...
 
 MIN_SAMPLING_TEMPERATURE = 0.01
 
@@ -71,7 +76,7 @@ def make_sampler(
           be filtered by min_p sampling.
         top_k (int, optional): The top k tokens ranked by probability to constrain
           the sampling to.
-        top_n_sigma (float, optional): Top-nσ sampling. Keeps only tokens whose
+        top_n_sigma (float, optional): Top-n-sigma sampling. Keeps only tokens whose
           logit is within ``top_n_sigma`` standard deviations of the max logit
           (``logit >= max - top_n_sigma * std``), computed on the raw logits.
           ``0`` disables it. Typical values ~0.5-2.0; smaller is more selective.
@@ -111,13 +116,13 @@ def make_sampler(
 
 
 def make_logits_processors(
-    logit_bias: Optional[Dict[int, float]] = None,
-    repetition_penalty: Optional[float] = None,
-    repetition_context_size: Optional[int] = 20,
-    presence_penalty: Optional[float] = None,
-    presence_context_size: Optional[int] = 20,
-    frequency_penalty: Optional[float] = None,
-    frequency_context_size: Optional[int] = 20,
+    logit_bias: dict[int, float] | None = None,
+    repetition_penalty: float | None = None,
+    repetition_context_size: int | None = 20,
+    presence_penalty: float | None = None,
+    presence_context_size: int | None = 20,
+    frequency_penalty: float | None = None,
+    frequency_context_size: int | None = 20,
 ) -> list[Callable[[mx.array, mx.array], mx.array]]:
     """
     Make logits processors for use with ``generate_step``.
@@ -151,10 +156,7 @@ def make_logits_processors(
 
         def logit_bias_processor(_: mx.array, logits: mx.array) -> mx.array:
             # Native ArrayAt.add accepts arrays; its ndarray overload lacks dtype typing.
-            add = cast(
-                Callable[[mx.array], mx.array], getattr(logits.at[:, indices], "add")
-            )
-            return add(values)
+            return cast(_ArrayAtUpdater, logits.at[:, indices]).add(values)
 
         logits_processors.append(logit_bias_processor)
 
@@ -206,14 +208,14 @@ def _apply_top_k(logprobs: mx.array, top_k: int) -> mx.array:
 
 def apply_top_n_sigma(logits: mx.array, n_sigma: float) -> mx.array:
     """
-    Apply top-nσ sampling to the logits.
+    Apply top-n-sigma sampling to the logits.
 
     Keeps only tokens whose logit lies within ``n_sigma`` standard deviations of
     the maximum logit, i.e. ``logit >= max - n_sigma * std``, where ``max`` and
     ``std`` are taken over the raw (pre-softmax) logits. Because it thresholds
     the logits directly, it is invariant to temperature scaling.
 
-    Paper: "Top-nσ: Not All Logits Are You Need" (https://arxiv.org/abs/2411.07641).
+    Paper: "Top-n-sigma: Not All Logits Are You Need" (https://arxiv.org/abs/2411.07641).
 
     Args:
         logits: A vector of logits.
@@ -405,7 +407,7 @@ def position_keys(
     return mx.stack(
         [
             mx.random.key(position_seed(seed, row, pos))
-            for row, pos in zip(row_ids, positions)
+            for row, pos in zip(row_ids, positions, strict=True)
         ]
     )
 
@@ -419,7 +421,7 @@ class PositionedTargetSampler:
         temperature: float,
         top_p: float,
         top_k: int = 0,
-        seed: Optional[int] = 0,
+        seed: int | None = 0,
         min_p: float = 0.0,
         top_n_sigma: float = 0.0,
         p_less: bool = False,
@@ -589,10 +591,7 @@ def make_frequency_penalty(
         if len(tokens) > 0:
             tokens = tokens[-context_size:]
             # Keep native scatter subtraction: repeated token indices count repeatedly.
-            subtract = cast(
-                Callable[[float], mx.array], getattr(logits.at[:, tokens], "subtract")
-            )
-            logits = subtract(penalty)
+            logits = cast(_ArrayAtUpdater, logits.at[:, tokens]).subtract(penalty)
         return logits
 
     return frequency_penalty_processor
@@ -603,7 +602,7 @@ def top_p_sampling(
     top_p: float,
     temperature: float,
     *,
-    key: Optional[mx.array] = None,
+    key: mx.array | None = None,
 ) -> mx.array:
     """
     Apply top-p (nucleus) sampling to logits.

@@ -7,9 +7,8 @@ expensive re-computation when the same image is discussed across turns.
 
 import hashlib
 from collections import OrderedDict
-from collections.abc import Hashable
+from collections.abc import Hashable, Sequence
 from pathlib import Path
-from typing import Optional, Sequence, Union
 
 import mlx.core as mx
 import numpy as np
@@ -17,7 +16,8 @@ from PIL import Image
 
 from med_vlm_mlx.contracts import ImageSource
 
-VisionFeatures = Union[mx.array, Sequence[mx.array]]
+type ImageKeySource = ImageSource | Sequence[ImageKeySource] | None
+VisionFeatures = mx.array | Sequence[mx.array]
 
 
 class VisionFeatureCache:
@@ -52,10 +52,10 @@ class VisionFeatureCache:
         self.current_bytes = 0
         self._cache: OrderedDict[tuple[object, ...], VisionFeatures] = OrderedDict()
 
-    def _make_key(
-        self, image_source: ImageSource | Sequence[ImageSource]
-    ) -> tuple[object, ...]:
+    def _make_key(self, image_source: ImageKeySource) -> tuple[object, ...]:
         """Derive a structural key for supported image sources."""
+        if image_source is None:
+            return ("none",)
         if isinstance(image_source, (str, Path)):
             path = Path(image_source)
             if path.is_file():
@@ -69,8 +69,6 @@ class VisionFeatureCache:
                     stat.st_ino,
                 )
             return ("source", str(image_source))
-        if isinstance(image_source, (list, tuple)):
-            return ("sequence", tuple(self._make_key(img) for img in image_source))
         if isinstance(image_source, Image.Image):
             rgb = image_source.convert("RGB")
             return ("image", rgb.size, hashlib.sha256(rgb.tobytes()).digest())
@@ -79,45 +77,47 @@ class VisionFeatureCache:
         if isinstance(image_source, mx.array):
             data = np.ascontiguousarray(image_source.view(mx.uint8), dtype=np.uint8)
             dtype = str(image_source.dtype).removeprefix("mlx.core.")
-        elif isinstance(image_source, np.ndarray):
+            return (
+                "array",
+                tuple(image_source.shape),
+                dtype,
+                hashlib.sha256(data).digest(),
+            )
+        if isinstance(image_source, np.ndarray):
             data = np.ascontiguousarray(image_source)
-            dtype = image_source.dtype.name
-        else:
-            return ("sequence", tuple(self._make_key(img) for img in image_source))
-        return (
-            "array",
-            tuple(image_source.shape),
-            dtype,
-            hashlib.sha256(data).digest(),
-        )
+            return (
+                "array",
+                tuple(image_source.shape),
+                image_source.dtype.name,
+                hashlib.sha256(data).digest(),
+            )
+        return ("sequence", tuple(self._make_key(img) for img in image_source))
 
-    def get(
+    def cache_key(
         self,
-        image_source: ImageSource | Sequence[ImageSource],
+        image_source: ImageKeySource,
         *,
         namespace: Hashable | None = None,
-    ) -> Optional[VisionFeatures]:
-        """Look up cached features. Returns None on miss."""
-        key = (namespace, self._make_key(image_source))
+    ) -> tuple[object, ...]:
+        """Build the namespaced lookup key once so callers can probe and insert once."""
+        return (namespace, self._make_key(image_source))
+
+    def get_key(self, key: tuple[object, ...]) -> VisionFeatures | None:
+        """Look up cached features by a key previously built with :meth:`cache_key`."""
         if key in self._cache:
             self._cache.move_to_end(key)
             return self._cache[key]
         return None
 
-    def put(
-        self,
-        image_source: ImageSource | Sequence[ImageSource],
-        features: VisionFeatures,
-        *,
-        namespace: Hashable | None = None,
-    ) -> None:
-        """Store features in the cache, evicting LRU if full."""
-        features = features if isinstance(features, mx.array) else tuple(features)
-        key = (namespace, self._make_key(image_source))
+    def put_key(self, key: tuple[object, ...], features: VisionFeatures) -> None:
+        """Store features under a precomputed key, evicting LRU entries if full."""
+        stored: VisionFeatures = (
+            features if isinstance(features, mx.array) else tuple(features)
+        )
         previous = self._cache.pop(key, None)
         if previous is not None:
             self.current_bytes -= self._feature_bytes(previous)
-        size = self._feature_bytes(features)
+        size = self._feature_bytes(stored)
         if not self.max_size or size > self.max_bytes:
             return
         while self._cache and (
@@ -126,8 +126,27 @@ class VisionFeatureCache:
         ):
             _, evicted = self._cache.popitem(last=False)
             self.current_bytes -= self._feature_bytes(evicted)
-        self._cache[key] = features
+        self._cache[key] = stored
         self.current_bytes += size
+
+    def get(
+        self,
+        image_source: ImageKeySource,
+        *,
+        namespace: Hashable | None = None,
+    ) -> VisionFeatures | None:
+        """Look up cached features. Returns None on miss."""
+        return self.get_key(self.cache_key(image_source, namespace=namespace))
+
+    def put(
+        self,
+        image_source: ImageKeySource,
+        features: VisionFeatures,
+        *,
+        namespace: Hashable | None = None,
+    ) -> None:
+        """Store features in the cache, evicting LRU if full."""
+        self.put_key(self.cache_key(image_source, namespace=namespace), features)
 
     @staticmethod
     def _feature_bytes(features: VisionFeatures) -> int:

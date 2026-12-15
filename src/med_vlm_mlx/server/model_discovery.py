@@ -1,7 +1,8 @@
 """Inspect local model candidates without importing checkpoint code or weights."""
 
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterable, TypedDict
+from typing import TypedDict
 
 from huggingface_hub import HFCacheInfo
 from pydantic import TypeAdapter
@@ -49,7 +50,9 @@ def _weight_status(directory: Path) -> bool | None:
                 return False
             shards.add(Path(filename))
     if any(
-        shard.is_absolute() or ".." in shard.parts or shard.suffix != ".safetensors"
+        shard.is_absolute()
+        or ".." in shard.parts
+        or shard.suffix.lower() != ".safetensors"
         for shard in shards
     ):
         return False

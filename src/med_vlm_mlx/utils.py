@@ -14,13 +14,8 @@ from textwrap import dedent
 from types import ModuleType
 from typing import (
     TYPE_CHECKING,
-    Callable,
-    List,
     Literal,
-    Optional,
     Protocol,
-    Tuple,
-    Union,
     cast,
 )
 
@@ -145,7 +140,7 @@ def skip_multimodal_module(path: str) -> bool:
 
 
 def get_model_and_args(
-    config: JSONObject, model_path: Optional[Path] = None
+    config: JSONObject, model_path: Path | None = None
 ) -> tuple[ModuleType, str]:
     """Resolve the maintained MedGemma model architecture.
 
@@ -165,8 +160,8 @@ def get_model_and_args(
 
 
 def _quantization_path_aliases(
-    path: str, model: Optional[nn.Module] = None
-) -> Tuple[str, ...]:
+    path: str, model: nn.Module | None = None
+) -> tuple[str, ...]:
     """Return checkpoint quantization keys that may refer to a module path."""
     aliases = [path]
     if path.startswith("language_model."):
@@ -176,7 +171,7 @@ def _quantization_path_aliases(
 
 
 def _quantization_for_module_path(
-    quantization: QuantizationConfig, path: str, model: Optional[nn.Module] = None
+    quantization: QuantizationConfig, path: str, model: nn.Module | None = None
 ) -> QuantizationOptions | None:
     for alias in _quantization_path_aliases(path, model):
         value = quantization.get(alias)
@@ -190,7 +185,7 @@ def _quantization_for_module_path(
 def _drop_modules_without_weights(
     model: nn.Module,
     weights: dict[str, mx.array],
-    declared_keys: Optional[set[str]] = None,
+    declared_keys: set[str] | None = None,
 ) -> None:
     """Drop weightless top-level VLM modules the checkpoint manifest also omits."""
     weighted_modules = {key.partition(".")[0] for key in weights}
@@ -213,8 +208,8 @@ def _drop_modules_without_weights(
         )
 
 
-class _SnapshotDownload(Protocol):
-    def __call__(
+class _HuggingFaceHubModule(Protocol):
+    def snapshot_download(
         self,
         *,
         repo_id: str,
@@ -227,11 +222,27 @@ class _SnapshotDownload(Protocol):
     ) -> str: ...
 
 
+class _ModelWithPath(Protocol):
+    model_path: Path
+
+
+class _ProcessorWithDetokenizer(Protocol):
+    detokenizer: object
+
+
+class _TokenizerWithStopping(Protocol):
+    stopping_criteria: object
+
+
+class _ModelCardClass(Protocol):
+    def from_template(self, card_data: object) -> object: ...
+
+
 def get_model_path(
     path_or_hf_repo: str,
-    revision: Optional[str] = None,
+    revision: str | None = None,
     force_download: bool = False,
-    allow_patterns: Optional[List[str]] = None,
+    allow_patterns: list[str] | None = None,
     cache_dir: str | None = None,
     local_files_only: bool = False,
     token: str | bool | None = None,
@@ -255,7 +266,7 @@ def get_model_path(
     model_path = Path(path_or_hf_repo)
     if not model_path.exists():
         model_path = Path(
-            cast(_SnapshotDownload, getattr(huggingface_hub, "snapshot_download"))(
+            cast(_HuggingFaceHubModule, huggingface_hub).snapshot_download(
                 repo_id=path_or_hf_repo,
                 revision=revision,
                 allow_patterns=allow_patterns
@@ -394,7 +405,11 @@ def load_model(
         shards: list[Path] = []
         for shard in sorted({value for value in weight_map.values() if isinstance(value, str)}):
             relative = Path(shard)
-            if relative.is_absolute() or ".." in relative.parts or relative.suffix != ".safetensors":
+            if (
+                relative.is_absolute()
+                or ".." in relative.parts
+                or relative.suffix.lower() != ".safetensors"
+            ):
                 raise ValueError("Safetensors shards must be relative .safetensors paths")
             shards.append(model_path / relative)
         # The index's tensor names are the checkpoint manifest even when its
@@ -441,8 +456,12 @@ def load_model(
     has_quantization = "quantization" in config
     if config["model_type"] == "gemma4":
         native_config = gemma4.ModelConfig.from_dict(config)
-        native_config.text_config = gemma4.TextConfig.from_dict(_config_object(config["text_config"], "text_config"))
-        native_config.vision_config = gemma4.VisionConfig.from_dict(_config_object(config["vision_config"], "vision_config"))
+        native_config.text_config = gemma4.TextConfig.from_dict(
+            _config_object(config["text_config"], "text_config")
+        )
+        native_config.vision_config = gemma4.VisionConfig.from_dict(
+            _config_object(config["vision_config"], "vision_config")
+        )
         # Gemma4Processor only accepts text and images; Model.sanitize drops
         # audio weights so MedGemma 2 E4B does not retain unused tensors in RAM.
         model = gemma4.Model(apply_generation_config_defaults(native_config, config))
@@ -474,6 +493,7 @@ def load_model(
     if (quantization := config.get("quantization", None)) is not None:
         quantization = TypeAdapter(QuantizationConfig).validate_python(quantization)
         quantized_model = model
+        scale_keys = {key for key in weights if key.endswith(".scales")}
 
         def get_class_predicate(p: str, m: nn.Module) -> bool | QuantizationOptions:
             per_module_quantization = _quantization_for_module_path(
@@ -490,7 +510,7 @@ def load_model(
             if isinstance(weight, mx.array) and weight.size % 64 != 0:
                 return False
             # Handle legacy models which may not have everything quantized
-            return f"{p}.scales" in weights
+            return f"{p}.scales" in scale_keys
 
         native_options = _native_quantization_options(quantization)
         nn.quantize(
@@ -518,28 +538,28 @@ def load_model(
     if not lazy:
         evaluate(model.parameters())
 
-    setattr(model, "model_path", model_path)
+    cast(_ModelWithPath, model).model_path = model_path
     model.eval()
     return model
 
 
 class _ReadSafetensors(Protocol):
-    def __call__(
+    def load(
         self, file: str, /, *, format: Literal["safetensors"]
     ) -> dict[str, mx.array]: ...
 
 
 def _load_safetensors(path: str) -> dict[str, mx.array]:
-    return cast(_ReadSafetensors, getattr(mx, "load"))(path, format="safetensors")
+    return cast(_ReadSafetensors, mx).load(path, format="safetensors")
 
 
 def load(
     path_or_hf_repo: str,
     lazy: bool = False,
-    revision: Optional[str] = None,
+    revision: str | None = None,
     strict: bool = True,
     **kwargs: object,
-) -> Tuple[nn.Module, ProcessorMixin]:
+) -> tuple[nn.Module, ProcessorMixin]:
     """
     Load the model and tokenizer from a given path or a huggingface repository.
 
@@ -588,7 +608,7 @@ def load(
     return model, processor
 
 
-def load_config(model_path: Union[str, Path], **kwargs: object) -> JSONObject:
+def load_config(model_path: str | Path, **kwargs: object) -> JSONObject:
     """Load model configuration from a path or Hugging Face repo.
 
     Args:
@@ -662,7 +682,9 @@ def load_processor(
         # Get the tokenizer object
         tokenizer_obj = processor.tokenizer
 
-        setattr(processor, "detokenizer", detokenizer_class(tokenizer_obj))
+        cast(_ProcessorWithDetokenizer, processor).detokenizer = detokenizer_class(
+            tokenizer_obj
+        )
 
         # Create and assign the StoppingCriteria
         criteria = StoppingCriteria(
@@ -670,14 +692,14 @@ def load_processor(
             tokenizer_obj,
             additional_eos_token_ids=getattr(processor, "additional_eos_token_ids", ()),
         )
-        setattr(processor.tokenizer, "stopping_criteria", criteria)
+        cast(_TokenizerWithStopping, processor.tokenizer).stopping_criteria = criteria
 
     return processor
 
 
 def fetch_from_hub(
     model_path: Path, lazy: bool = False, **kwargs: object
-) -> Tuple[nn.Module, JSONObject, ProcessorMixin]:
+) -> tuple[nn.Module, JSONObject, ProcessorMixin]:
     """Return the model, config and processor for a local checkpoint."""
     model = load_model(model_path, lazy, **kwargs)
     config = load_config(model_path, **kwargs)
@@ -718,21 +740,24 @@ def make_shards(
 
 
 def create_model_card(
-    path: Union[str, Path], hf_path: Optional[Union[str, Path]] = None
+    path: str | Path, hf_path: str | Path | None = None
 ) -> None:
     """
     Create model card for a converted MLX model.
 
     Args:
         path (Union[str, Path]): Local path to the converted model.
-        hf_path (Optional[Union[str, Path]]): Original Hugging Face repo id or local path used for conversion.
+        hf_path: Local path or Hugging Face repo id used for conversion, if any.
     """
     from huggingface_hub import ModelCard, ModelCardData
 
     if hf_path is None:
-        card = cast(
-            Callable[[ModelCardData], ModelCard], getattr(ModelCard, "from_template")
-        )(ModelCardData(language="en"))
+        loaded = cast(_ModelCardClass, ModelCard).from_template(
+            ModelCardData(language="en")
+        )
+        if not isinstance(loaded, ModelCard):
+            raise TypeError("ModelCard.from_template must return a ModelCard")
+        card = loaded
     else:
         card = ModelCard.load(hf_path)
     if not isinstance(card.data, ModelCardData):
@@ -774,8 +799,9 @@ def upload_to_hub(path: str, upload_repo: str, *, private: bool = True) -> None:
     if hf_path is not None:
         provenance = f"""
         This model was converted to MLX format from [`{hf_path}`](https://huggingface.co/{hf_path})
-        using med-vlm-mlx version **{__version__}**, MedMLX's fork of [MLX-VLM](https://github.com/Blaizzy/mlx-vlm).
-        Refer to the [original model card](https://huggingface.co/{hf_path}) for more details on the model.
+        using med-vlm-mlx version **{__version__}**, MedMLX's fork of
+        [MLX-VLM](https://github.com/Blaizzy/mlx-vlm).
+        Refer to the [original model card](https://huggingface.co/{hf_path}) for details.
         """
     else:
         provenance = ""
@@ -794,7 +820,12 @@ def upload_to_hub(path: str, upload_repo: str, *, private: bool = True) -> None:
         ```
 
         ```bash
-        med-vlm-mlx generate --model {upload_repo} --max-tokens 100 --temperature 0.0 --prompt "Describe this image." --image <path_to_image>
+        med-vlm-mlx generate \\
+          --model {upload_repo} \\
+          --max-tokens 100 \\
+          --temperature 0.0 \\
+          --prompt "Describe this image." \\
+          --image <path_to_image>
         ```
         """)
     card.save(card_path)
@@ -810,7 +841,7 @@ def upload_to_hub(path: str, upload_repo: str, *, private: bool = True) -> None:
 
 
 def save_weights(
-    save_path: Union[str, Path],
+    save_path: str | Path,
     model: nn.Module,
     *,
     donate_weights: bool = False,
@@ -858,7 +889,7 @@ def save_weights(
 
         save_safetensors(shard_path, shard, metadata={"format": "mlx"})
 
-        for weight_name in shard.keys():
+        for weight_name in shard:
             weight_map[weight_name] = shard_name
         del shard
 
@@ -869,12 +900,13 @@ def save_weights(
             index_data,
             f,
             indent=4,
+            allow_nan=False,
         )
 
 
 def save_config(
     config: JSONObject,
-    config_path: Union[str, Path],
+    config_path: str | Path,
 ) -> None:
     """Save the model configuration to the ``config_path``.
 
@@ -893,11 +925,11 @@ def save_config(
 
     # write the updated config to the config_path (if provided)
     with open(config_path, "w") as fid:
-        json.dump(config, fid, indent=4)
+        json.dump(config, fid, indent=4, allow_nan=False)
 
 
 def load_image(
-    image_source: Union[str, Path, BytesIO, Image.Image], timeout: int = 10
+    image_source: str | Path | BytesIO | Image.Image, timeout: int = 10
 ) -> Image.Image:
     """
     Helper function to load an image from either a URL, file path, data URI,
@@ -1181,14 +1213,14 @@ def group_images_by_shape(
     return grouped_images, grouped_indices
 
 
-def resolve_eos_token_ids(eos_token_ids: object, tokenizer: object) -> List[int]:
+def resolve_eos_token_ids(eos_token_ids: object, tokenizer: object) -> list[int]:
     """Union configured EOS token ids with the tokenizer's own EOS.
 
     A checkpoint's ``eos_token_id`` can disagree with the token its chat template
     ends turns on -- Chandra OCR 2 configures ``<|endoftext|>`` but emits
     ``<|im_end|>`` -- so neither source alone is enough to stop generation.
     """
-    resolved: List[int] = []
+    resolved: list[int] = []
     sources: tuple[object, ...] = (
         eos_token_ids,
         getattr(tokenizer, "eos_token_ids", None),
@@ -1231,8 +1263,8 @@ class StoppingCriteria:
         Add new token IDs to the list of EOS token IDs.
 
         Args:
-            new_eos_token_ids: Integer, string, or list of integers/strings representing token IDs to add.
-                               If strings are provided, they will be converted to integers if possible.
+            new_eos_token_ids: Token ID, name, or collection of IDs/names to append.
+                Numeric strings are parsed as integers when possible.
         """
         if new_eos_token_ids is None:
             return
@@ -1287,7 +1319,7 @@ class ThinkingBudgetCriteria:
         tokenizer: TokenEncoder,
         thinking_budget: int,
         thinking_end_token: str = "</think>",
-        thinking_start_token: Optional[str] = None,
+        thinking_start_token: str | None = None,
         enable_thinking: bool = False,
         prompt_preopens_thinking: bool = False,
     ) -> None:
@@ -1312,7 +1344,7 @@ class ThinkingBudgetCriteria:
         self.thinking_start_token_id = start_ids[-1]
         self.thinking_end_token_id = end_ids[-1]
 
-        self._forced_sequence: List[int] = []
+        self._forced_sequence: list[int] = []
         newline_ids = tokenizer.encode("\n", add_special_tokens=False)
         if newline_ids:
             self._forced_sequence.append(newline_ids[-1])
@@ -1324,7 +1356,7 @@ class ThinkingBudgetCriteria:
         self.budget_exceeded = False
         self.forced_token_id: int | None = None
 
-    def __call__(self, token_id: int) -> Optional[int]:
+    def __call__(self, token_id: int) -> int | None:
         """Process a token and return a forced token ID if budget exceeded, else None."""
         if self.enable_thinking and token_id == self.thinking_start_token_id:
             self.in_thinking = True
@@ -1350,7 +1382,7 @@ class ThinkingBudgetCriteria:
         self.forced_token_id = None
         return None
 
-    def pop_forced_token_id(self) -> Optional[int]:
+    def pop_forced_token_id(self) -> int | None:
         """Return and clear the pending forced token ID, if any."""
         if self.forced_token_id is None or not self.enable_thinking:
             return None

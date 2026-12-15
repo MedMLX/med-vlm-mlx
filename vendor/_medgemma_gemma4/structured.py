@@ -1,8 +1,16 @@
 import json
-from med_vlm_mlx.contracts import JSONObject
+from threading import Lock
+from typing import TYPE_CHECKING, Protocol, cast
+from weakref import WeakKeyDictionary
 
 import mlx.core as mx
 import numpy as np
+
+from med_vlm_mlx.contracts import JSONObject, array_int_list
+
+if TYPE_CHECKING:
+    from llguidance import LLMatcher, LLTokenizer
+    from transformers import PreTrainedTokenizerFast
 
 _LLGUIDANCE_MASK_KERNEL = mx.fast.metal_kernel(
     name="med_vlm_mlx_llguidance_mask",
@@ -21,33 +29,33 @@ _LLGUIDANCE_MASK_KERNEL = mx.fast.metal_kernel(
 )
 
 
+class _MaskKernel(Protocol):
+    def __call__(
+        self,
+        *,
+        inputs: list[mx.array],
+        template: list[tuple[str, mx.Dtype]],
+        grid: tuple[int, int, int],
+        threadgroup: tuple[int, int, int],
+        output_shapes: list[tuple[int, ...]],
+        output_dtypes: list[mx.Dtype],
+    ) -> list[mx.array]: ...
+
+
 def _apply_llguidance_mask(logits: mx.array, mask: mx.array) -> mx.array:
     if logits.ndim == 1:
         logits = logits[None, :]
     if mask.ndim == 1:
         mask = mask[None, :]
-    return _LLGUIDANCE_MASK_KERNEL(
+    outputs = cast(_MaskKernel, _LLGUIDANCE_MASK_KERNEL)(
         inputs=[logits, mask],
         template=[("T", logits.dtype)],
         grid=(logits.shape[1], logits.shape[0], 1),
         threadgroup=(256, 1, 1),
         output_shapes=[logits.shape],
         output_dtypes=[logits.dtype],
-    )[0]
-
-
-def _allocate_shared_bitmask(batch_size: int, vocab_size: int):
-    """Allocate a CPU-writable mask backed by MLX shared memory."""
-    mask = mx.full(
-        (batch_size, (vocab_size + 31) // 32),
-        -1,
-        dtype=mx.int32,
     )
-    mx.eval(mask)
-    view = np.array(mask, copy=False)
-    if not view.flags["C_CONTIGUOUS"] or not view.flags["WRITEABLE"]:
-        raise RuntimeError("MLX bitmask must expose writable contiguous memory")
-    return mask, view
+    return outputs[0]
 
 
 class LLGuidanceLogitsProcessor:
@@ -58,22 +66,22 @@ class LLGuidanceLogitsProcessor:
     (batch, vocab).
     """
 
-    def __init__(self, grammar: str, llg_tokenizer) -> None:
+    def __init__(self, grammar: str, llg_tokenizer: "LLTokenizer") -> None:
         self.grammar = grammar
         self.llg_tokenizer = llg_tokenizer
         self.is_first_token = True
-        self._mask_cursor = -1
+        self.ll_matchers: list[LLMatcher] | None = None
+        self.bitmask: np.ndarray[tuple[int, ...], np.dtype[np.int32]] | None = None
+        self.bitmask_mx: mx.array | None = None
 
     def clone(self) -> "LLGuidanceLogitsProcessor":
         return LLGuidanceLogitsProcessor(self.grammar, self.llg_tokenizer)
 
-    def reset(self):
+    def reset(self) -> None:
         self.is_first_token = True
         self.ll_matchers = None
         self.bitmask = None
         self.bitmask_mx = None
-        self._mask_buffers = None
-        self._mask_cursor = -1
 
     def _setup(self, batch_size: int) -> None:
         from llguidance import LLMatcher
@@ -81,13 +89,13 @@ class LLGuidanceLogitsProcessor:
         self.ll_matchers = [
             LLMatcher(self.llg_tokenizer, self.grammar) for _ in range(batch_size)
         ]
-        self._mask_buffers = [
-            _allocate_shared_bitmask(batch_size, self.llg_tokenizer.vocab_size)
-            for _ in range(2)
-        ]
-        self._mask_cursor = -1
+        # Fill into CPU scratch and materialize an immutable MLX copy per step
+        # so pipelined async_eval never races CPU bitmask writes against GPU reads.
+        words = (self.llg_tokenizer.vocab_size + 31) // 32
+        self.bitmask = np.full((batch_size, words), -1, dtype=np.int32)
 
     def _consume_tokens(self, last_tokens: list[int]) -> None:
+        assert self.ll_matchers is not None
         for i, last_token in enumerate(last_tokens):
             self.ll_matchers[i].consume_token(last_token)
             error = self.ll_matchers[i].get_error()
@@ -97,10 +105,11 @@ class LLGuidanceLogitsProcessor:
     def _fill_next_token_mask(self) -> mx.array:
         import llguidance.numpy
 
-        self._mask_cursor = (self._mask_cursor + 1) % len(self._mask_buffers)
-        self.bitmask_mx, self.bitmask = self._mask_buffers[self._mask_cursor]
+        assert self.ll_matchers is not None and self.bitmask is not None
+        self.bitmask.fill(-1)
         for i, matcher in enumerate(self.ll_matchers):
             llguidance.numpy.fill_next_token_bitmask(matcher, self.bitmask, i)
+        self.bitmask_mx = mx.array(self.bitmask, dtype=mx.int32)
         return self.bitmask_mx
 
     def _apply_bitmask(self, logits: mx.array) -> mx.array:
@@ -138,7 +147,7 @@ class LLGuidanceLogitsProcessor:
             self._setup(batch_size)
             self.is_first_token = False
         else:
-            self._consume_tokens(input_ids[:, -1].tolist())
+            self._consume_tokens(array_int_list(input_ids[:, -1]))
 
         return self._apply_bitmask(logits)
 
@@ -146,30 +155,36 @@ class LLGuidanceLogitsProcessor:
 def _serialize_schema(schema: str | JSONObject) -> str:
     if isinstance(schema, str):
         return schema
-    return json.dumps(schema)
+    return json.dumps(schema, allow_nan=False)
 
 
 # Building an llguidance tokenizer walks the entire vocab (~1.5s for a 150k
 # token model), so we keep the result around for the lifetime of the process.
-from weakref import WeakKeyDictionary
+_llg_tokenizer_cache: WeakKeyDictionary[object, "LLTokenizer"] = (
+    WeakKeyDictionary()
+)
+_llg_tokenizer_lock = Lock()
 
-_llg_tokenizer_cache = WeakKeyDictionary()
 
-
-def build_json_schema_logits_processor(tokenizer, schema: str | JSONObject):
+def build_json_schema_logits_processor(
+    tokenizer: object, schema: str | JSONObject
+) -> LLGuidanceLogitsProcessor:
     try:
         import llguidance as llg
         import llguidance.hf
     except ImportError as exc:
         raise ImportError(
             "llguidance is required for structured response_format generation. "
-            "Install mlx-vlm with llguidance available."
+            "Install med-vlm-mlx with llguidance available."
         ) from exc
 
-    llg_tokenizer = _llg_tokenizer_cache.get(tokenizer)
-    if llg_tokenizer is None:
-        llg_tokenizer = llguidance.hf.from_tokenizer(tokenizer)
-        _llg_tokenizer_cache[tokenizer] = llg_tokenizer
+    with _llg_tokenizer_lock:
+        llg_tokenizer = _llg_tokenizer_cache.get(tokenizer)
+        if llg_tokenizer is None:
+            llg_tokenizer = llguidance.hf.from_tokenizer(
+                cast("PreTrainedTokenizerFast", tokenizer)
+            )
+            _llg_tokenizer_cache[tokenizer] = llg_tokenizer
 
     schema_text = _serialize_schema(schema)
     if hasattr(llg, "JsonCompiler"):

@@ -7,22 +7,27 @@ import logging
 import time
 import uuid
 from collections.abc import Callable, Sequence
-from typing import List, Optional, Tuple
+from contextlib import closing
+from queue import Queue
+from threading import Event, Thread
 
 import mlx.core as mx
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
+from med_vlm_mlx._stream_cleanup import clear_mlx_streams
 from med_vlm_mlx.contracts import (
     ImageSource,
     JSONObject,
     JSONValue,
 )
 from med_vlm_mlx.generate import generate, stream_generate
+from med_vlm_mlx.generate.common import GenerationResult
 from med_vlm_mlx.generate.types import GenerateTextKwargs, resolve_tokenizer
 from med_vlm_mlx.prompt_utils import apply_chat_template
 from med_vlm_mlx.server.generation import (
+    GenerationArguments,
     GenerationMetrics,
     PromptTooLongError,
     StreamingToken,
@@ -37,6 +42,7 @@ from med_vlm_mlx.server.request_normalization import (
 from med_vlm_mlx.server.runtime import metrics_store, runtime
 from med_vlm_mlx.server.schemas import (
     ChatChoice,
+    ChatLogprobContent,
     ChatLogprobs,
     ChatMessage,
     ChatRequest,
@@ -50,6 +56,7 @@ from med_vlm_mlx.server.schemas import (
 from med_vlm_mlx.server.services import (
     CachedModelLoader,
     ContextPreflight,
+    LoadedModel,
     LogprobFormatter,
     ProtocolServices,
     TokenDecoder,
@@ -65,10 +72,47 @@ from med_vlm_mlx.tool_calls import ToolTurn
 
 logger = logging.getLogger("med_vlm_mlx.server")
 
-get_cached_model: CachedModelLoader
-_preflight_stream_context_budget: ContextPreflight
-_count_thinking_tag_tokens: Callable[[str, str | None, str | None], int]
-_make_logprob_content: LogprobFormatter
+
+def _unregistered_loader(model_path: str, *, model_kind: str = "auto") -> LoadedModel:
+    del model_path, model_kind
+    raise RuntimeError("OpenAI routes were invoked before registering server services")
+
+
+async def _unregistered_preflight(
+    *,
+    endpoint: str,
+    model: str,
+    prompt: str,
+    images: list[ImageSource] | None = None,
+    args: GenerationArguments,
+) -> None:
+    del endpoint, model, prompt, images, args
+    raise RuntimeError("OpenAI routes were invoked before registering server services")
+
+
+def _unregistered_tag_counter(
+    _text: str, _start: str | None, _end: str | None
+) -> int:
+    raise RuntimeError("OpenAI routes were invoked before registering server services")
+
+
+def _unregistered_logprobs(
+    tokenizer: TokenDecoder,
+    token_id: int,
+    logprob: float,
+    top_logprobs: list[tuple[int, float]] | None = None,
+    top_k: int = 0,
+) -> ChatLogprobContent:
+    del tokenizer, token_id, logprob, top_logprobs, top_k
+    raise RuntimeError("OpenAI routes were invoked before registering server services")
+
+
+get_cached_model: CachedModelLoader = _unregistered_loader
+_preflight_stream_context_budget: ContextPreflight = _unregistered_preflight
+_count_thinking_tag_tokens: Callable[[str, str | None, str | None], int] = (
+    _unregistered_tag_counter
+)
+_make_logprob_content: LogprobFormatter = _unregistered_logprobs
 _MISSING_INPUT_DETAIL = (
     "Request must include at least one non-empty message content or media input."
 )
@@ -80,7 +124,9 @@ def _has_non_empty_text(value: JSONValue) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def _content_has_effective_input(content: JSONValue) -> bool:
+def _content_has_effective_input(
+    content: JSONValue, *, allow_images: bool = True
+) -> bool:
     if _has_non_empty_text(content):
         return True
     if content is None:
@@ -95,17 +141,19 @@ def _content_has_effective_input(content: JSONValue) -> bool:
                     item.get("content")
                 ):
                     return True
-            elif item_type in ("image_url", "input_image"):
-                image = item.get("image_url") or item.get("file_id")
+            elif allow_images and item_type in ("image_url", "input_image"):
+                image = item.get("image_url")
                 if isinstance(image, dict):
                     image = image.get("url")
-                if image:
+                if _has_non_empty_text(image):
                     return True
-            elif _content_has_effective_input(item.get("content")):
+            elif _content_has_effective_input(
+                item.get("content"), allow_images=allow_images
+            ):
                 return True
         return False
     if isinstance(content, dict):
-        return _content_has_effective_input([content])
+        return _content_has_effective_input([content], allow_images=allow_images)
     return bool(str(content).strip())
 
 
@@ -113,11 +161,21 @@ def _message_has_effective_input(message: JSONValue | BaseModel) -> bool:
     message = as_plain_dict(message)
     if not isinstance(message, dict):
         return False
+    allow_images = message.get("role") == "user"
     return (
-        _content_has_effective_input(message.get("content"))
+        _content_has_effective_input(
+            message.get("content"), allow_images=allow_images
+        )
         or _has_non_empty_text(message.get("reasoning_content"))
         or _has_non_empty_text(message.get("reasoning"))
     )
+
+
+def _extract_image_url(item: JSONObject) -> str:
+    raw = item.get("image_url")
+    if isinstance(raw, dict):
+        raw = raw.get("url")
+    return _STR_ADAPTER.validate_python(raw, strict=True)
 
 
 def _ensure_effective_input(
@@ -136,7 +194,7 @@ def _final_chat_chunk(
     request_id: str,
     model: str,
     finish_reason: str,
-    predicted_per_second: Optional[float] = None,
+    predicted_per_second: float | None = None,
 ) -> ChatStreamChunk:
     return ChatStreamChunk(
         id=request_id,
@@ -217,28 +275,14 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
         images: list[ImageSource] = []
         processed_messages: list[JSONObject] = []
         for message in request.messages:
-            if isinstance(message.content, list):
-                if message.role == "user":
-                    for raw_item in message.content:
-                        item = _JSON_OBJECT_ADAPTER.validate_python(
-                            raw_item, strict=True
-                        )
-                        item_type = item.get("type")
-                        if item_type == "input_image":
-                            images.append(
-                                _STR_ADAPTER.validate_python(
-                                    item["image_url"], strict=True
-                                )
-                            )
-                        elif item_type == "image_url":
-                            image_url = _JSON_OBJECT_ADAPTER.validate_python(
-                                item["image_url"], strict=True
-                            )
-                            images.append(
-                                _STR_ADAPTER.validate_python(
-                                    image_url["url"], strict=True
-                                )
-                            )
+            if isinstance(message.content, list) and message.role == "user":
+                for raw_item in message.content:
+                    item = _JSON_OBJECT_ADAPTER.validate_python(
+                        raw_item, strict=True
+                    )
+                    item_type = item.get("type")
+                    if item_type in ("input_image", "image_url"):
+                        images.append(_extract_image_url(item))
             processed_messages.append(
                 chat_message_to_prompt(message.model_dump(exclude_none=True))
             )
@@ -246,12 +290,14 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
         normalize_instruction_messages(processed_messages)
         _ensure_effective_input(processed_messages, images=images)
 
-        model, processor, config = get_cached_model(request.model)
+        model, processor, config = await asyncio.to_thread(
+            get_cached_model, request.model
+        )
 
         try:
             gen_args = build_gen_args(request, processor)
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=str(e))
+        except (ValueError, ValidationError) as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
 
         tool_turn = None
         template_options = gen_args.to_template_kwargs()
@@ -304,7 +350,8 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
             )
 
             async def stream_generator():
-                token_iterator = None
+                fallback_thread: Thread | None = None
+                cancel_fallback = Event()
                 token_iter = None  # For ResponseGenerator cleanup
                 metrics_finalized = False
                 metrics = GenerationMetrics()
@@ -445,6 +492,15 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             yield f"data: {chunk_data.model_dump_json()}\n\n"
 
                         finish_reason = finish_reason or "stop"
+                        completion_tokens = max(
+                            0,
+                            output_tokens
+                            - _count_thinking_tag_tokens(
+                                full_output,
+                                gen_args.thinking_start_token,
+                                gen_args.thinking_end_token,
+                            ),
+                        )
                         chunk_data = _final_chat_chunk(
                             request_id,
                             request.model,
@@ -458,18 +514,41 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                                 request.model,
                                 metrics,
                                 ctx.prompt_tokens,
-                                output_tokens,
+                                completion_tokens,
                             )
                             yield f"data: {chunk_data.model_dump_json()}\n\n"
                     else:
-                        # Fallback to stream_generate
-                        token_iterator = stream_generate(
-                            model=model,
-                            processor=processor,
-                            prompt=formatted_prompt,
-                            image=images,
-                            **generation_kwargs(gen_args, kwargs),
+                        # Fallback to stream_generate off the event loop on one MLX worker thread.
+                        fallback_queue: Queue[GenerationResult | Exception | None] = (
+                            Queue()
                         )
+                        fallback_kwargs = generation_kwargs(gen_args, kwargs)
+
+                        def _run_fallback_stream() -> None:
+                            try:
+                                with closing(
+                                    stream_generate(
+                                        model=model,
+                                        processor=processor,
+                                        prompt=formatted_prompt,
+                                        image=images,
+                                        **fallback_kwargs,
+                                    )
+                                ) as chunks:
+                                    for item in chunks:
+                                        if cancel_fallback.is_set():
+                                            break
+                                        fallback_queue.put(item)
+                            except Exception as exc:
+                                fallback_queue.put(exc)
+                            finally:
+                                clear_mlx_streams()
+                                fallback_queue.put(None)
+
+                        fallback_thread = Thread(
+                            target=_run_fallback_stream, daemon=True
+                        )
+                        fallback_thread.start()
 
                         request_id = f"chatcmpl-{uuid.uuid4()}"
                         output_text = ""
@@ -485,7 +564,12 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             gen_args.thinking_end_token,
                             prompt_prefix=formatted_prompt,
                         )
-                        for chunk in token_iterator:
+                        while True:
+                            chunk = await asyncio.to_thread(fallback_queue.get)
+                            if chunk is None:
+                                break
+                            if isinstance(chunk, Exception):
+                                raise chunk
 
                             output_text += chunk.text
                             stream_prompt_tokens = chunk.prompt_tokens
@@ -543,6 +627,15 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             yield f"data: {chunk_data.model_dump_json()}\n\n"
 
                         finish_reason = finish_reason or "stop"
+                        completion_tokens = max(
+                            0,
+                            output_tokens
+                            - _count_thinking_tag_tokens(
+                                output_text,
+                                gen_args.thinking_start_token,
+                                gen_args.thinking_end_token,
+                            ),
+                        )
                         chunk_data = _final_chat_chunk(
                             request_id,
                             request.model,
@@ -556,26 +649,20 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                                 request.model,
                                 metrics,
                                 stream_prompt_tokens,
-                                output_tokens,
+                                completion_tokens,
                             )
                             yield f"data: {chunk_data.model_dump_json()}\n\n"
 
-                    metrics_text = full_output or output_text
-                    completion_tokens = max(
-                        0,
-                        output_tokens
-                        - _count_thinking_tag_tokens(
-                            metrics_text,
-                            gen_args.thinking_start_token,
-                            gen_args.thinking_end_token,
-                        ),
-                    )
                     envelope = build_metrics_envelope(
                         endpoint="/chat/completions",
                         model=request.model,
                         stream=True,
                         backend=(
-                            "continuous_batching"
+                            (
+                                "stream_generate"
+                                if model.config.model_type == "gemma4"
+                                else "continuous_batching"
+                            )
                             if runtime.response_generator is not None
                             else "generate"
                         ),
@@ -615,16 +702,18 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                         )
                         metrics_finalized = True
                     logger.exception("Chat completion stream generation failed: %s", e)
-                    error_data = json.dumps({"error": str(e)})
+                    error_data = json.dumps(
+                        {"error": "Stream generation failed"}, allow_nan=False
+                    )
                     yield f"data: {error_data}\n\n"
 
                 finally:
+                    cancel_fallback.set()
+                    if fallback_thread is not None:
+                        await asyncio.to_thread(fallback_thread.join, 5.0)
                     # Close the token iterator to trigger cleanup (important for ResponseGenerator)
                     if token_iter is not None:
-                        try:
-                            token_iter.close()
-                        except Exception:
-                            pass
+                        token_iter.close()
                     if not metrics_finalized:
                         metrics_store().record_failure(
                             endpoint="/chat/completions",
@@ -658,16 +747,16 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                 metrics = GenerationMetrics()
                 finish_reason = None
 
-                collected_logprobs: List[
-                    Tuple[int, float, Optional[List[Tuple[int, float]]]]
+                collected_logprobs: list[
+                    tuple[int, float, list[tuple[int, float]] | None]
                 ] = []
 
                 if (response_generator := runtime.response_generator) is not None:
 
                     def _blocking_generate():
                         metrics = GenerationMetrics()
-                        logprobs: List[
-                            Tuple[int, float, Optional[List[Tuple[int, float]]]]
+                        logprobs: list[
+                            tuple[int, float, list[tuple[int, float]] | None]
                         ] = []
                         text = ""
                         pt = gt = 0
@@ -677,26 +766,25 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             images=list[ImageSource](images) if images else None,
                             args=gen_args,
                         )
-                        pt = ctx.prompt_tokens
-                        for token in token_iter:
-                            text += token.text
-                            gt += getattr(token, "token_count", 1)
-                            metrics.record_chunk(token)
-                            if (
-                                request.logprobs
-                                and token.finish_reason != "stop"
-                                and token.logprobs is not None
-                            ):
-                                logprobs.append(
-                                    (token.token, token.logprobs, token.top_logprobs)
-                                )
-                            if token.finish_reason:
-                                fr = token.finish_reason
-                                break
                         try:
+                            pt = ctx.prompt_tokens
+                            for token in token_iter:
+                                text += token.text
+                                gt += getattr(token, "token_count", 1)
+                                metrics.record_chunk(token)
+                                if (
+                                    request.logprobs
+                                    and token.finish_reason != "stop"
+                                    and token.logprobs is not None
+                                ):
+                                    logprobs.append(
+                                        (token.token, token.logprobs, token.top_logprobs)
+                                    )
+                                if token.finish_reason:
+                                    fr = token.finish_reason
+                                    break
+                        finally:
                             token_iter.close()
-                        except Exception:
-                            pass
                         return pt, text, gt, fr, metrics, logprobs
 
                     (
@@ -708,13 +796,16 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                         collected_logprobs,
                     ) = await asyncio.to_thread(_blocking_generate)
                 else:
-                    gen_result = generate(
-                        model=model,
-                        processor=processor,
-                        prompt=formatted_prompt,
-                        image=images,
-                        verbose=logger.isEnabledFor(logging.DEBUG),
-                        **generation_kwargs(gen_args, kwargs),
+                    fallback_kwargs = generation_kwargs(gen_args, kwargs)
+                    gen_result = await asyncio.to_thread(
+                        lambda: generate(
+                            model=model,
+                            processor=processor,
+                            prompt=formatted_prompt,
+                            image=images,
+                            verbose=logger.isEnabledFor(logging.DEBUG),
+                            **fallback_kwargs,
+                        )
                     )
                     full_text = gen_result.text
                     prompt_tokens = gen_result.prompt_tokens
@@ -740,10 +831,14 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                 )
 
                 # Count raw generated tokens minus thinking tag tokens
-                completion_tokens = output_tokens - _count_thinking_tag_tokens(
-                    full_text,
-                    gen_args.thinking_start_token,
-                    gen_args.thinking_end_token,
+                completion_tokens = max(
+                    0,
+                    output_tokens
+                    - _count_thinking_tag_tokens(
+                        full_text,
+                        gen_args.thinking_start_token,
+                        gen_args.thinking_end_token,
+                    ),
                 )
 
                 usage_stats = UsageStats.from_metrics(
@@ -771,7 +866,9 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                         ]
                     )
 
-                assistant = ChatMessage(role="assistant", content=content or None, reasoning=reasoning)
+                assistant = ChatMessage(
+                    role="assistant", content=content or None, reasoning=reasoning
+                )
                 if tool_turn is not None:
                     message = tool_turn.assistant(full_text)
                     assistant = ChatMessage.model_validate(message)
@@ -816,7 +913,11 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                     model=request.model,
                     stream=False,
                     backend=(
-                        ("stream_generate" if model.config.model_type == "gemma4" else "continuous_batching")
+                        (
+                            "stream_generate"
+                            if model.config.model_type == "gemma4"
+                            else "continuous_batching"
+                        )
                         if runtime.response_generator is not None
                         else "generate"
                     ),
@@ -846,7 +947,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                 )
                 mx.clear_cache()
                 gc.collect()
-                raise HTTPException(status_code=400, detail=str(e))
+                raise HTTPException(status_code=400, detail=str(e)) from e
             except Exception as e:
                 metrics_store().record_failure(
                     endpoint="/chat/completions",
@@ -857,7 +958,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                 logger.exception("Chat completion generation failed: %s", e)
                 mx.clear_cache()
                 gc.collect()
-                raise HTTPException(status_code=500, detail=f"Generation failed: {e}")
+                raise HTTPException(status_code=500, detail="Generation failed") from e
 
     except HTTPException as http_exc:
         # Re-raise HTTP exceptions (like model loading failure)
@@ -868,5 +969,5 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
         mx.clear_cache()
         gc.collect()
         raise HTTPException(
-            status_code=500, detail=f"An unexpected error occurred: {e}"
-        )
+            status_code=500, detail="An unexpected error occurred"
+        ) from e

@@ -7,9 +7,10 @@ import json
 from collections.abc import Callable, Container, Mapping
 from copy import copy
 from functools import partial
+from itertools import pairwise
 from json import JSONDecodeError
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional, Protocol, Self, cast
+from typing import TYPE_CHECKING, ClassVar, Protocol, Self, cast, runtime_checkable
 
 from transformers import PreTrainedTokenizerBase
 
@@ -307,7 +308,7 @@ class BPEStreamingDetokenizer(StreamingDetokenizer):
     the SPM detokenizer.
     """
 
-    byte_decoder: dict[str, int] = {}
+    byte_decoder: ClassVar[dict[str, int]] = {}
 
     def __init__(
         self,
@@ -397,7 +398,7 @@ class BPEStreamingDetokenizer(StreamingDetokenizer):
             ord("ÿ") + 1,
         ]
         n = 0
-        for i, (start, stop) in enumerate(zip(limits, limits[1:])):
+        for i, (start, stop) in enumerate(pairwise(limits)):
             if i % 2 == 0:
                 for b in range(start, stop):
                     char_to_bytes[chr(2**8 + n)] = b
@@ -480,7 +481,7 @@ class ServerTokenStreamer:
             return self._emit_text(self._bpe_text_for_token(token))
         return self._fallback_advance(token, finish_reason=None)
 
-    def _fallback_advance(self, token: int, finish_reason: Optional[str]) -> str:
+    def _fallback_advance(self, token: int, finish_reason: str | None) -> str:
         if finish_reason == "stop":
             self._detokenizer.finalize()
         else:
@@ -489,7 +490,7 @@ class ServerTokenStreamer:
                 self._detokenizer.finalize()
         return self._detokenizer.last_segment
 
-    def advance(self, token: int, finish_reason: Optional[str]) -> str:
+    def advance(self, token: int, finish_reason: str | None) -> str:
         """Return the text delta for one token and finish reason.
 
         A ``"stop"`` finish reason suppresses the token itself; any non-``None``
@@ -515,24 +516,36 @@ class ServerTokenStreamer:
         return self._emit_text(self._decoder.decode(b"", final=True))
 
 
+@runtime_checkable
+class _HasDetokenizer(Protocol):
+    @property
+    def detokenizer(self) -> StreamingDetokenizer: ...
+
+
 def make_streaming_detokenizer(
     processor: ProcessorLike | TokenizerLike | PreTrainedTokenizerBase,
 ) -> StreamingDetokenizer:
     """Return an isolated, reset streaming detokenizer for a processor."""
     # load_processor installs this hook on HF processors and bare tokenizers;
     # their stubs do not declare the attached streaming detokenizer.
-    detokenizer = copy(cast(StreamingDetokenizer, getattr(processor, "detokenizer")))
+    if not isinstance(processor, _HasDetokenizer):
+        raise AttributeError(
+            f"{type(processor).__name__!r} object has no attribute 'detokenizer'"
+        )
+    detokenizer = copy(processor.detokenizer)
     detokenizer.reset()
     return detokenizer
 
 
 def _match(a: JSONValue, b: JSONValue) -> bool:
-    if type(a) != type(b):
+    if type(a) is not type(b):
         return False
     if isinstance(a, dict) and isinstance(b, dict):
         return len(a) == len(b) and all(k in b and _match(a[k], b[k]) for k in a)
     if isinstance(a, list) and isinstance(b, list):
-        return len(a) == len(b) and all(_match(ai, bi) for ai, bi in zip(a, b))
+        return len(a) == len(b) and all(
+            _match(ai, bi) for ai, bi in zip(a, b, strict=True)
+        )
 
     return a == b
 
@@ -576,11 +589,13 @@ def load_detokenizer_factory(
 
     tokenizer_file = model_path / "tokenizer.json"
     if tokenizer_file.exists():
-        with open(tokenizer_file, "r") as f:
+        with open(tokenizer_file) as f:
             try:
                 tokenizer_content: object = json.load(f)
             except JSONDecodeError as e:
-                raise JSONDecodeError("Failed to parse tokenizer.json", e.doc, e.pos)
+                raise JSONDecodeError(
+                    "Failed to parse tokenizer.json", e.doc, e.pos
+                ) from e
 
         if not is_json_object(tokenizer_content):
             raise ValueError("tokenizer.json must contain a JSON object")

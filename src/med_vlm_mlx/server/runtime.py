@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Dict, Iterator, Optional
+from typing import TYPE_CHECKING
 
 from med_vlm_mlx.server.runtime_config import RuntimeConfig
 from med_vlm_mlx.server.state_types import ModelResources
@@ -20,10 +21,10 @@ class ModelCacheRegistry:
         self.default_kind = default_kind
         self._caches: dict[str, ModelResources] = {}
 
-    def _kind(self, kind: Optional[str] = None) -> str:
+    def _kind(self, kind: str | None = None) -> str:
         return kind or self.default_kind
 
-    def for_kind(self, kind: Optional[str] = None) -> ModelResources:
+    def for_kind(self, kind: str | None = None) -> ModelResources:
         """Return the resources for ``kind``, or an empty mapping when unloaded."""
         return self._caches.get(self._kind(kind), {})
 
@@ -32,11 +33,11 @@ class ModelCacheRegistry:
         self._caches[self._kind(kind)] = cache
         return cache
 
-    def pop(self, kind: str) -> Optional[ModelResources]:
+    def pop(self, kind: str) -> ModelResources | None:
         """Remove and return the resources for ``kind``."""
         return self._caches.pop(self._kind(kind), None)
 
-    def clear(self, kind: Optional[str] = None) -> None:
+    def clear(self, kind: str | None = None) -> None:
         """Drop one kind's resources, or every kind when ``kind`` is ``None``."""
         if kind is None:
             self._caches.clear()
@@ -61,10 +62,10 @@ class ServerRuntime:
     """Process-wide server state shared by routes and the worker."""
 
     model_cache: ModelCacheRegistry = field(default_factory=ModelCacheRegistry)
-    response_generator: Optional[ResponseGenerator] = None
-    metrics: Optional[ServerMetricsStore] = None
-    preload_failures: Dict[str, Dict[str, str]] = field(
-        default_factory=dict[str, Dict[str, str]]
+    response_generator: ResponseGenerator | None = None
+    metrics: ServerMetricsStore | None = None
+    preload_failures: dict[str, dict[str, str]] = field(
+        default_factory=dict[str, dict[str, str]]
     )
     config: RuntimeConfig = field(default_factory=RuntimeConfig.from_env)
 

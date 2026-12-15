@@ -3,16 +3,13 @@
 import os
 from typing import (
     TYPE_CHECKING,
-    List,
     Literal,
-    Optional,
-    Tuple,
-    Union,
+    Required,
     cast,
 )
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from typing_extensions import Required, TypeAlias, TypedDict
+from typing_extensions import TypedDict
 
 from med_vlm_mlx.contracts import JSONObject, JSONValue
 
@@ -151,8 +148,8 @@ class ResponseInputImageParam(TypedDict, total=False):
     type: Required[
         Literal["input_image"]
     ]  # The type of the input item. Always `input_image`.
-    image_url: Optional[str]
-    file_id: Optional[str]
+    image_url: str | None
+    file_id: str | None
     """A file reference. This server currently rejects file IDs."""
 
 
@@ -171,15 +168,13 @@ class ResponseImageUrlParam(TypedDict, total=False):
     image_url: Required[ImageUrl]
 
 
-ResizeShapeInput: TypeAlias = Union[Tuple[int], Tuple[int, int]]
+type ResizeShapeInput = tuple[int] | tuple[int, int]
 
-ResponseInputContentParam: TypeAlias = Union[
-    ResponseInputTextParam,
-    ResponseInputImageParam,
-    ResponseImageUrlParam,
-]
+type ResponseInputContentParam = (
+    ResponseInputTextParam | ResponseInputImageParam | ResponseImageUrlParam
+)
 
-ResponseInputMessageContentListParam: TypeAlias = List[ResponseInputContentParam]
+type ResponseInputMessageContentListParam = list[ResponseInputContentParam]
 
 
 class ResponseOutputText(TypedDict, total=False):
@@ -191,7 +186,7 @@ class ResponseOutputText(TypedDict, total=False):
     ]  # The type of the output item. Always `output_text`
 
 
-ResponseOutputMessageContentList: TypeAlias = List[ResponseOutputText]
+type ResponseOutputMessageContentList = list[ResponseOutputText]
 
 
 class ChatMessage(FlexibleBaseModel):
@@ -201,17 +196,17 @@ class ChatMessage(FlexibleBaseModel):
         ...,
         description="Role of the message sender.",
     )
-    content: Union[
-        str,
-        None,
-        ResponseInputMessageContentListParam,
-        ResponseOutputMessageContentList,
-    ] = Field(default=None, description="Content of the message.")
-    reasoning_content: Optional[str] = Field(
+    content: (
+        str
+        | None
+        | ResponseInputMessageContentListParam
+        | ResponseOutputMessageContentList
+    ) = Field(default=None, description="Content of the message.")
+    reasoning_content: str | None = Field(
         default=None,
         description="Thinking/reasoning content (when thinking is enabled).",
     )
-    reasoning: Optional[str] = Field(
+    reasoning: str | None = Field(
         default=None,
         description=(
             "Deprecated alias for reasoning_content, kept for backward compatibility."
@@ -249,7 +244,7 @@ class GenerationTimings(BaseModel):
     peak_memory: float = 0.0
 
     @staticmethod
-    def _derive_gen_tps(token_times: List[float]) -> Optional[float]:
+    def _derive_gen_tps(token_times: list[float]) -> float | None:
         if len(token_times) < 2:
             return None
         elapsed = token_times[-1] - token_times[0]
@@ -298,7 +293,7 @@ class GenerationTimings(BaseModel):
 class StreamingTimings(BaseModel):
     """Timing data available while a response is still streaming."""
 
-    predicted_per_second: Optional[float] = None
+    predicted_per_second: float | None = None
 
 
 class VLMRequest(FlexibleBaseModel):
@@ -321,7 +316,7 @@ class VLMRequest(FlexibleBaseModel):
     top_k: int = Field(0, description="Top-k sampling.")
     min_p: float = Field(0.0, description="Min-p sampling.")
     top_n_sigma: float = Field(
-        0.0, description="Top-nσ sampling. 0 disables; typical ~0.5-2.0."
+        0.0, description="Top-n-sigma sampling. 0 disables; typical ~0.5-2.0."
     )
     p_less: bool = Field(
         False, description="Hyperparameter-free p-less sampling (on/off)."
@@ -330,56 +325,56 @@ class VLMRequest(FlexibleBaseModel):
         1.0, description="Locally typical sampling. 1.0 disables; typical ~0.2-0.95."
     )
     seed: int = Field(DEFAULT_SEED, description="Seed for random generation.")
-    repetition_penalty: Optional[float] = Field(
+    repetition_penalty: float | None = Field(
         default=None, description="Repetition penalty."
     )
-    repetition_context_size: Optional[int] = Field(
+    repetition_context_size: int | None = Field(
         default=None, description="Repetition penalty context size."
     )
-    presence_penalty: Optional[float] = Field(
+    presence_penalty: float | None = Field(
         default=None, description="Presence penalty."
     )
-    presence_context_size: Optional[int] = Field(
+    presence_context_size: int | None = Field(
         default=None, description="Presence penalty context size."
     )
-    frequency_penalty: Optional[float] = Field(
+    frequency_penalty: float | None = Field(
         default=None, description="Frequency penalty."
     )
-    frequency_context_size: Optional[int] = Field(
+    frequency_context_size: int | None = Field(
         default=None, description="Frequency penalty context size."
     )
-    logit_bias: Optional[JSONValue] = Field(
+    logit_bias: JSONValue | None = Field(
         default=None, description="Logit bias dict."
     )
-    enable_thinking: Optional[bool] = Field(
+    enable_thinking: bool | None = Field(
         default=None,
         description=(
             "Override server thinking mode for this request. If omitted, the "
             "server default set by --enable-thinking is used."
         ),
     )
-    reasoning: Optional[JSONValue] = Field(
+    reasoning: JSONValue | None = Field(
         default=None,
         description="OpenAI-compatible reasoning configuration.",
     )
-    reasoning_effort: Optional[str] = Field(
+    reasoning_effort: str | None = Field(
         default=None,
         description="OpenAI-compatible reasoning effort.",
     )
-    thinking_budget: Optional[int] = Field(
+    thinking_budget: int | None = Field(
         default=None, description="Max thinking tokens."
     )
-    thinking_start_token: Optional[str] = Field(
+    thinking_start_token: str | None = Field(
         default=None, description="Thinking start token."
     )
-    thinking_end_token: Optional[str] = Field(
+    thinking_end_token: str | None = Field(
         default=None, description="Thinking end token."
     )
-    logprobs: Optional[bool] = Field(
+    logprobs: bool | None = Field(
         default=None,
         description="Return log-probabilities for each output token.",
     )
-    top_logprobs: Optional[int] = Field(
+    top_logprobs: int | None = Field(
         default=None,
         description=(
             "Number of most-likely tokens to return at each position "
@@ -387,7 +382,7 @@ class VLMRequest(FlexibleBaseModel):
             "the TOP_LOGPROBS_K env var; values above the cap are clamped."
         ),
     )
-    resize_shape: Optional[ResizeShapeInput] = Field(
+    resize_shape: ResizeShapeInput | None = Field(
         default=None,
         description=(
             "Fit each image within this box, keeping its aspect ratio, before the "
@@ -451,8 +446,8 @@ class ChatRequest(GenerationRequest):
 
     tools: list[JSONObject] | None = None
     tool_choice: Literal["auto", "required", "none"] | None = None
-    messages: List[ChatMessage]
-    stream_options: Optional[StreamOptions] = None
+    messages: list[ChatMessage]
+    stream_options: StreamOptions | None = None
     _reject_unsupported = model_validator(mode="before")(_reject_unsupported_inputs)
 
 
@@ -461,7 +456,7 @@ class TopLogprob(BaseModel):
 
     token: str
     logprob: float
-    bytes: Optional[List[int]] = None
+    bytes: list[int] | None = None
 
 
 class ChatLogprobContent(BaseModel):
@@ -469,14 +464,14 @@ class ChatLogprobContent(BaseModel):
 
     token: str
     logprob: float
-    bytes: Optional[List[int]] = None
-    top_logprobs: List[TopLogprob] = []
+    bytes: list[int] | None = None
+    top_logprobs: list[TopLogprob] = []
 
 
 class ChatLogprobs(BaseModel):
     """Log probabilities for a whole completion."""
 
-    content: List[ChatLogprobContent] = []
+    content: list[ChatLogprobContent] = []
 
 
 class ChatChoice(BaseModel):
@@ -485,7 +480,7 @@ class ChatChoice(BaseModel):
     index: int = 0
     finish_reason: str = "stop"
     message: ChatMessage
-    logprobs: Optional[ChatLogprobs] = None
+    logprobs: ChatLogprobs | None = None
 
 
 class ChatResponse(BaseModel):
@@ -495,18 +490,18 @@ class ChatResponse(BaseModel):
     object: str = "chat.completion"
     created: int = 0
     model: str = ""
-    choices: List[ChatChoice] = []
-    usage: Optional[UsageStats] = None
-    timings: Optional[GenerationTimings] = None
+    choices: list[ChatChoice] = []
+    usage: UsageStats | None = None
+    timings: GenerationTimings | None = None
 
 
 class ChatStreamChoice(BaseModel):
     """One streamed choice delta."""
 
     index: int = 0
-    finish_reason: Optional[str] = None
+    finish_reason: str | None = None
     delta: ChatMessage
-    logprobs: Optional[ChatLogprobs] = None
+    logprobs: ChatLogprobs | None = None
 
 
 class ChatStreamChunk(BaseModel):
@@ -516,9 +511,9 @@ class ChatStreamChunk(BaseModel):
     object: str = "chat.completion.chunk"
     created: int = 0
     model: str = ""
-    choices: List[ChatStreamChoice] = []
-    usage: Optional[UsageStats] = None
-    timings: Optional[Union[GenerationTimings, StreamingTimings]] = None
+    choices: list[ChatStreamChoice] = []
+    usage: UsageStats | None = None
+    timings: GenerationTimings | StreamingTimings | None = None
 
 
 # Models for Anthropic-compatible /v1/messages endpoint
@@ -539,4 +534,4 @@ class ModelsResponse(BaseModel):
     """Model listing response."""
 
     object: Literal["list"]
-    data: List[ModelInfo]
+    data: list[ModelInfo]

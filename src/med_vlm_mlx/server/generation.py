@@ -7,18 +7,18 @@ import logging
 import os
 import time
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import closing, nullcontext
 from dataclasses import dataclass, field
 from queue import Empty as QueueEmpty
 from queue import Queue
 from threading import Event, Lock, Thread
-from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, cast
+from typing import TYPE_CHECKING, ReadOnly, cast
 
 import mlx.core as mx
 import numpy as np
 from fastapi import HTTPException
-from typing_extensions import ReadOnly, TypedDict
+from typing_extensions import TypedDict
 
 from med_vlm_mlx._stream_cleanup import clear_mlx_streams
 from med_vlm_mlx.contracts import (
@@ -233,7 +233,7 @@ def get_top_logprobs_k():
     return max(0, min(k, 20))
 
 
-def _token_window_rate(token_times: List[float], window: int) -> Optional[float]:
+def _token_window_rate(token_times: list[float], window: int) -> float | None:
     if len(token_times) < 2:
         return None
     subset = token_times[-window:]
@@ -245,7 +245,7 @@ def _token_window_rate(token_times: List[float], window: int) -> Optional[float]
     return (len(subset) - 1) / elapsed
 
 
-def _token_window_rate_first(token_times: List[float], window: int) -> Optional[float]:
+def _token_window_rate_first(token_times: list[float], window: int) -> float | None:
     if len(token_times) < 2:
         return None
     subset = token_times[:window]
@@ -274,7 +274,7 @@ class ServerMetricsStore:
         """Reset counters and history for a new accounting interval."""
         self.started_at = time.time()
         self._lock = Lock()
-        self._latest: Optional[MetricsEnvelope] = None
+        self._latest: MetricsEnvelope | None = None
         self._recent: deque[MetricsEnvelope] = deque(maxlen=self.history_limit)
         self._requests_started = 0
         self._requests_completed = 0
@@ -286,8 +286,8 @@ class ServerMetricsStore:
         self._generated_tokens_total = 0
         self._request_time_total_s = 0.0
         self._decode_time_total_s = 0.0
-        self._last_request_at: Optional[float] = None
-        self._last_error: Optional[RequestFailure] = None
+        self._last_request_at: float | None = None
+        self._last_error: RequestFailure | None = None
 
     def begin_request(self, *, endpoint: str, model: str, stream: bool):
         """Count a request start and take an in-flight slot."""
@@ -412,18 +412,18 @@ class ServerMetricsStore:
 
 
 def _prompt_eval_time_from_tps(
-    prompt_tokens: int, prompt_tps: Optional[float]
-) -> Optional[float]:
+    prompt_tokens: int, prompt_tps: float | None
+) -> float | None:
     if prompt_tokens <= 0 or prompt_tps is None or prompt_tps <= 0:
         return None
     return prompt_tokens / prompt_tps
 
 
 def _decode_elapsed_from_metrics(
-    token_times: List[float],
+    token_times: list[float],
     generated_tokens: int,
-    generation_tps: Optional[float],
-) -> Optional[float]:
+    generation_tps: float | None,
+) -> float | None:
     if len(token_times) >= 2:
         elapsed = token_times[-1] - token_times[0]
         if elapsed > 0:
@@ -444,11 +444,11 @@ def build_metrics_envelope(
     generated_tokens: int,
     request_elapsed_s: float,
     request_started_s: float,
-    token_times: Optional[List[float]] = None,
-    prompt_tps: Optional[float] = None,
-    generation_tps: Optional[float] = None,
-    peak_memory_gb: Optional[float] = None,
-    finish_reason: Optional[str] = None,
+    token_times: list[float] | None = None,
+    prompt_tps: float | None = None,
+    generation_tps: float | None = None,
+    peak_memory_gb: float | None = None,
+    finish_reason: str | None = None,
     image_count: int = 0,
     thinking_enabled: bool = False,
 ) -> MetricsEnvelope:
@@ -509,13 +509,8 @@ def load_model_resources(model_path: str):
     """
     try:
         logger.info("Loading model: %s", model_path)
-        # Use the load function from utils.py which handles path resolution and loading
-        trust_remote_code = (
-            os.environ.get("MLX_TRUST_REMOTE_CODE", "false").lower() == "true"
-        )
         model, processor = load(
             model_path,
-            trust_remote_code=trust_remote_code,
             max_kv_size=get_configured_context_limit(),
         )
         model = require_generation_model(model)
@@ -529,9 +524,9 @@ def load_model_resources(model_path: str):
             processor = resolve_tokenizer(processor)
         logger.info("Model and processor loaded successfully.")
         return model, processor, config
-    except Exception as e:
+    except (FileNotFoundError, ValueError, KeyError, OSError) as e:
         logger.exception("Error loading model %s: %s", model_path, e)
-        raise HTTPException(status_code=400, detail=f"Failed to load model: {e}")
+        raise HTTPException(status_code=400, detail="Failed to load model") from e
 
 
 # =============================================================================
@@ -564,25 +559,25 @@ class GenerationArguments:
     top_n_sigma: float = 0.0
     p_less: bool = False
     typical_p: float = 1.0
-    seed: Optional[int] = None
+    seed: int | None = None
     logprobs: bool = False
-    repetition_penalty: Optional[float] = None
-    repetition_context_size: Optional[int] = DEFAULT_REPETITION_CONTEXT_SIZE
-    presence_penalty: Optional[float] = None
-    presence_context_size: Optional[int] = DEFAULT_REPETITION_CONTEXT_SIZE
-    frequency_penalty: Optional[float] = None
-    frequency_context_size: Optional[int] = DEFAULT_REPETITION_CONTEXT_SIZE
-    logit_bias: Optional[dict[int, float]] = None
+    repetition_penalty: float | None = None
+    repetition_context_size: int | None = DEFAULT_REPETITION_CONTEXT_SIZE
+    presence_penalty: float | None = None
+    presence_context_size: int | None = DEFAULT_REPETITION_CONTEXT_SIZE
+    frequency_penalty: float | None = None
+    frequency_context_size: int | None = DEFAULT_REPETITION_CONTEXT_SIZE
+    logit_bias: dict[int, float] | None = None
     enable_thinking: bool = DEFAULT_ENABLE_THINKING
-    reasoning: Optional[bool] = None
-    reasoning_effort: Optional[str] = None
-    thinking_budget: Optional[int] = None
-    thinking_start_token: Optional[str] = None
-    thinking_end_token: Optional[str] = None
+    reasoning: bool | None = None
+    reasoning_effort: str | None = None
+    thinking_budget: int | None = None
+    thinking_start_token: str | None = None
+    thinking_end_token: str | None = None
     tool_schema: JSONObject | None = None
     skip_special_tokens: bool = True
     # Per-request ``(width, height)`` bound applied while loading each image.
-    resize_shape: Optional[Tuple[int, int]] = None
+    resize_shape: tuple[int, int] | None = None
 
     def __post_init__(self):
         """Clamp the sampling temperature to the supported minimum."""
@@ -673,9 +668,9 @@ class QueuedGenerationRequest:
     raw_inputs: ProcessedInputs
     prompt_tokens: int
     args: GenerationArguments
-    thinking_budget_criteria: Optional[ThinkingBudgetCriteria] = None
-    images: Optional[list[ImageSource]] = None
-    request_id: Optional[str] = None
+    thinking_budget_criteria: ThinkingBudgetCriteria | None = None
+    images: list[ImageSource] | None = None
+    request_id: str | None = None
     queued_at: float = field(default_factory=time.perf_counter)
 
 
@@ -689,17 +684,17 @@ class GenerationMetrics:
     nonempty chunks, and is unavailable with fewer than two timestamps.
     """
 
-    token_times: List[float] = field(default_factory=list[float])
+    token_times: list[float] = field(default_factory=list[float])
     peak_memory: float = 0.0
     cached_tokens: int = 0
-    prompt_tps: Optional[float] = None
-    generation_tps: Optional[float] = None
-    last_chunk_at: Optional[float] = None
-    last_chunk_rate: Optional[float] = None
+    prompt_tps: float | None = None
+    generation_tps: float | None = None
+    last_chunk_at: float | None = None
+    last_chunk_rate: float | None = None
     generated_tokens: int = 0
     first_chunk_tokens: int = 0
 
-    def record_chunk(self, chunk: StreamingToken | GenerationResult) -> Optional[float]:
+    def record_chunk(self, chunk: StreamingToken | GenerationResult) -> float | None:
         """Record one output chunk and return its instantaneous token rate."""
         now = getattr(chunk, "emitted_at", None) or time.perf_counter()
         token_count = getattr(chunk, "token_count", None)
@@ -724,7 +719,7 @@ class GenerationMetrics:
         return self.last_chunk_rate
 
     @property
-    def rate(self) -> Optional[float]:
+    def rate(self) -> float | None:
         """Return tokens per second after the first chunk, or ``None``."""
         if len(self.token_times) < 2:
             return None
@@ -759,14 +754,14 @@ class StreamingToken:
     text: str
     token: int
     logprobs: float | None
-    finish_reason: Optional[str]
+    finish_reason: str | None
     peak_memory: float = 0.0
-    prompt_tps: Optional[float] = None
-    generation_tps: Optional[float] = None
-    top_logprobs: Optional[List[Tuple[int, float]]] = None
+    prompt_tps: float | None = None
+    generation_tps: float | None = None
+    top_logprobs: list[tuple[int, float]] | None = None
     cached_tokens: int = 0
     token_count: int = 1
-    emitted_at: Optional[float] = None
+    emitted_at: float | None = None
 
 
 class _TokenIterator:
@@ -839,10 +834,7 @@ class _TokenIterator:
 
     def __del__(self):
         # Mirror generator semantics: implicit close on GC.
-        try:
-            self.close()
-        except Exception:
-            pass
+        self.close()
 
 
 class ResponseGenerator:
@@ -858,12 +850,12 @@ class ResponseGenerator:
     def __init__(
         self,
         model_path: str,
-        vision_cache: "VisionFeatureCache | None" = None,
+        vision_cache: VisionFeatureCache | None = None,
         kv_bits: float | None = None,
         kv_group_size: int = DEFAULT_KV_GROUP_SIZE,
         quantized_kv_start: int = DEFAULT_QUANTIZED_KV_START,
         top_logprobs_k: int = 0,
-        prefill_step_size: Optional[int] = None,
+        prefill_step_size: int | None = None,
     ):
         """Configure the worker and start the daemon thread that loads the model.
 
@@ -892,7 +884,7 @@ class ResponseGenerator:
         self._stop = False
         self._requests_lock = Lock()
         self._ready = Event()
-        self._load_error: Optional[Exception] = None
+        self._load_error: Exception | None = None
         self._cancelled: set[int] = set()
         self._cancel_lock = Lock()
         self._tokenizer_lock = Lock()
@@ -923,7 +915,7 @@ class ResponseGenerator:
                 "letting it finish in the background."
             )
 
-    def wait_until_ready(self, timeout: Optional[float] = None):
+    def wait_until_ready(self, timeout: float | None = None):
         """Block until the worker loads its model and raise any load error.
 
         Returns the model, processor and config, or raises ``RuntimeError`` if
@@ -945,6 +937,13 @@ class ResponseGenerator:
         with self._cancel_lock:
             pending, self._cancelled = self._cancelled, set()
             return pending
+
+    def _is_cancelled(self, uid: int) -> bool:
+        with self._cancel_lock:
+            if uid in self._cancelled:
+                self._cancelled.remove(uid)
+                return True
+            return False
 
     def _initialize_model(self):
         model, processor, config = load_model_resources(self.model_path)
@@ -973,9 +972,9 @@ class ResponseGenerator:
     def generate(
         self,
         prompt: str,
-        images: Optional[list[ImageSource]] = None,
-        args: Optional[GenerationArguments] = None,
-    ) -> Tuple[GenerationContext, "_TokenIterator"]:
+        images: list[ImageSource] | None = None,
+        args: GenerationArguments | None = None,
+    ) -> tuple[GenerationContext, _TokenIterator]:
         """Prepare and enqueue a request, then wait for its worker context.
 
         The returned iterator can cancel an unfinished request when closed. The
@@ -1179,7 +1178,7 @@ class ResponseGenerator:
         *,
         token: int,
         text: str,
-        finish_reason: Optional[str],
+        finish_reason: str | None,
         token_count: int = 1,
     ) -> float:
         now = time.perf_counter()
@@ -1256,7 +1255,7 @@ class ResponseGenerator:
 
     def _make_sampler(
         self, args: GenerationArguments
-    ) -> Optional[Callable[[mx.array], mx.array]]:
+    ) -> Callable[[mx.array], mx.array] | None:
         if args.temperature == 0:
             return None
         return PositionedTargetSampler(
@@ -1271,8 +1270,8 @@ class ResponseGenerator:
         )
 
     def _make_logits_processors(
-        self, args: GenerationArguments, input_ids: Optional[mx.array] = None
-    ) -> List[Callable[[mx.array, mx.array], mx.array]]:
+        self, args: GenerationArguments, input_ids: mx.array | None = None
+    ) -> list[Callable[[mx.array, mx.array], mx.array]]:
         processors = make_logits_processors(
             args.logit_bias,
             args.repetition_penalty,
@@ -1284,7 +1283,7 @@ class ResponseGenerator:
         )
         return processors
 
-    def _thinking_token_ids(self, args: GenerationArguments) -> Tuple[int, int]:
+    def _thinking_token_ids(self, args: GenerationArguments) -> tuple[int, int]:
         assert self.tokenizer is not None
         tokenizer = self.tokenizer
         if not isinstance(tokenizer, TokenEncoder):
@@ -1318,7 +1317,7 @@ class ResponseGenerator:
 
     def _make_thinking_budget_criteria(
         self, args: GenerationArguments, input_ids: ProcessorValue
-    ) -> Optional[ThinkingBudgetCriteria]:
+    ) -> ThinkingBudgetCriteria | None:
         if args.thinking_budget is None:
             return None
         assert isinstance(input_ids, mx.array)
@@ -1341,7 +1340,7 @@ class ResponseGenerator:
         self,
         raw_inputs: ProcessedInputs,
         images: list[ImageSource] | None = None,
-    ) -> Tuple[mx.array, PromptInputs]:
+    ) -> tuple[mx.array, PromptInputs]:
         """GPU-only: run vision encoder if needed. Must run on GPU thread."""
         assert self.model is not None
         input_ids = raw_inputs.get("input_ids")
@@ -1379,7 +1378,7 @@ class ResponseGenerator:
         self,
         *,
         active: bool,
-        capacity: Optional[int] = None,
+        capacity: int | None = None,
         idle_timeout: float = 0.1,
         coalesce_s: float = 0.0,
         sampling_key: tuple[float | int | bool | None, ...] | None = None,
@@ -1438,13 +1437,20 @@ class ResponseGenerator:
         finally:
             clear_mlx_streams()
 
-    def _run_gemma4(self, model: GenerationModelLike, processor: ProcessorLike | TokenizerLike) -> None:
+    def _run_gemma4(
+        self, model: GenerationModelLike, processor: ProcessorLike | TokenizerLike
+    ) -> None:
         """Run each request on the resident GPU thread with the Gemma 4 prefill policy."""
         from med_vlm_mlx.tool_calls import required_processor
 
         while (request := self.requests.get()) is not None:
             uid = id(request)
             try:
+                if self._stop:
+                    request.rqueue.put(RuntimeError("Generation worker is shutting down"))
+                    continue
+                if self._is_cancelled(uid):
+                    continue
                 opts = request.args.to_generate_kwargs()
                 opts.update(cast(GenerateTextKwargs, cast(object, request.raw_inputs)))
                 opts["mask"] = cast(mx.array, request.raw_inputs.get("attention_mask"))
@@ -1455,29 +1461,57 @@ class ResponseGenerator:
                 opts["quantized_kv_start"] = self.quantized_kv_start
                 opts["vision_cache"] = self.vision_cache
                 if request.args.tool_schema is not None:
-                    opts["logits_processors"] = [required_processor(self.tokenizer, request.args.tool_schema)]
+                    opts["logits_processors"] = [
+                        required_processor(self.tokenizer, request.args.tool_schema)
+                    ]
                 request.rqueue.put(GenerationContext(uid, request.prompt_tokens))
                 previous = 0
                 with closing(stream_generate(model, processor, "", **opts)) as chunks:
                     for chunk in chunks:
-                        if self._stop or uid in self._drain_cancellations():
+                        if self._stop or self._is_cancelled(uid):
                             break
+                        if chunk.token is None:
+                            request.rqueue.put(
+                                StreamingToken(
+                                    chunk.text,
+                                    0,
+                                    None,
+                                    chunk.finish_reason,
+                                    peak_memory=chunk.peak_memory,
+                                    prompt_tps=chunk.prompt_tps,
+                                    generation_tps=chunk.generation_tps,
+                                    top_logprobs=None,
+                                    token_count=0,
+                                )
+                            )
+                            continue
                         count = chunk.generation_tokens - previous
                         previous = chunk.generation_tokens
-                        token = int(chunk.token) if chunk.token is not None else 0
+                        token = int(chunk.token)
                         score = None
                         top = None
                         if request.args.logprobs and chunk.logprobs is not None:
                             scores = mx.array(chunk.logprobs).flatten()
                             score = float(scores[token])
-                            indices = array_int_list(mx.argsort(-scores)[:self.top_logprobs_k])
+                            indices = array_int_list(
+                                mx.argsort(-scores)[: self.top_logprobs_k]
+                            )
                             top = [(i, float(scores[i])) for i in indices]
-                        request.rqueue.put(StreamingToken(
-                            chunk.text, token, score, chunk.finish_reason,
-                            peak_memory=chunk.peak_memory, prompt_tps=chunk.prompt_tps,
-                            generation_tps=chunk.generation_tps, top_logprobs=top, token_count=count,
-                        ))
+                        request.rqueue.put(
+                            StreamingToken(
+                                chunk.text,
+                                token,
+                                score,
+                                chunk.finish_reason,
+                                peak_memory=chunk.peak_memory,
+                                prompt_tps=chunk.prompt_tps,
+                                generation_tps=chunk.generation_tps,
+                                top_logprobs=top,
+                                token_count=count,
+                            )
+                        )
             except Exception as exc:
+                logger.exception("Error in Gemma 4 generation request: %s", exc)
                 request.rqueue.put(exc)
             finally:
                 request.rqueue.put(None)
@@ -1545,10 +1579,9 @@ class ResponseGenerator:
                             )
                             info["rqueue"].put(None)
 
-                if new_items and batch_gen is not None and not active:
-                    if not batch_gen.has_work:
-                        batch_gen.close()
-                        batch_gen = None
+                if new_items and batch_gen is not None and not active and not batch_gen.has_work:
+                    batch_gen.close()
+                    batch_gen = None
 
                 for request in new_items:
                     rqueue = request.rqueue
@@ -1632,7 +1665,9 @@ class ResponseGenerator:
                 )
                 _notify_queues(error_queues.values(), e, None)
                 active.clear()
-                batch_gen = None
+                if batch_gen is not None:
+                    batch_gen.close()
+                    batch_gen = None
                 mx.clear_cache()
                 gc.collect()
 
@@ -1704,7 +1739,7 @@ class ResponseGenerator:
                 del active[r.uid]
 
     def _stream_text(
-        self, info: ActiveGeneration, token: int, finish_reason: Optional[str]
+        self, info: ActiveGeneration, token: int, finish_reason: str | None
     ) -> str:
         """Convert one generated token into a streaming text segment."""
         return info["streamer"].advance(token, finish_reason)
@@ -1717,8 +1752,8 @@ class ResponseGenerator:
     def validate_context_budget(
         self,
         prompt: str,
-        images: Optional[list[ImageSource]] = None,
-        args: Optional[GenerationArguments] = None,
+        images: list[ImageSource] | None = None,
+        args: GenerationArguments | None = None,
     ):
         """Validate request size before opening a streaming response."""
         if get_configured_context_limit() is None:

@@ -6,11 +6,10 @@ arrays without converting their dtype or evaluating lazy MLX computations.
 
 from __future__ import annotations
 
-from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
-    Callable,
     Protocol,
     TypedDict,
     TypeIs,
@@ -23,48 +22,42 @@ import numpy as np
 from PIL import Image
 
 
-class _Evaluation(Protocol):
-    def __call__(self, *values: object) -> None: ...
+class _MlxBoundaries(Protocol):
+    def eval(self, *values: object) -> None: ...
+    def async_eval(self, *values: object) -> None: ...
+    def einsum(self, subscripts: str, *operands: mx.array) -> mx.array: ...
+    def depends(
+        self, value: mx.array, dependencies: mx.array | Sequence[mx.array]
+    ) -> mx.array: ...
+    def save_safetensors(
+        self,
+        file: str | Path,
+        arrays: dict[str, mx.array],
+        metadata: dict[str, str] | None = None,
+    ) -> None: ...
 
 
 def evaluate(*values: object) -> None:
     """Evaluate array leaves; MLX ignores non-array leaves in nested containers."""
     # MLX 0.32.5 documents this API but leaves its variadic arguments untyped.
-    cast(_Evaluation, getattr(mx, "eval"))(*values)
+    cast(_MlxBoundaries, mx).eval(*values)
 
 
 def async_evaluate(*values: object) -> None:
     """Schedule evaluation using the same tree contract as ``mlx.core.eval``."""
-    cast(_Evaluation, getattr(mx, "async_eval"))(*values)
-
-
-class _Einsum(Protocol):
-    def __call__(self, subscripts: str, *operands: mx.array) -> mx.array: ...
+    cast(_MlxBoundaries, mx).async_eval(*values)
 
 
 def einsum(subscripts: str, *operands: mx.array) -> mx.array:
     """Contract array operands through MLX's documented variadic API."""
-    return cast(_Einsum, getattr(mx, "einsum"))(subscripts, *operands)
+    return cast(_MlxBoundaries, mx).einsum(subscripts, *operands)
 
 
 def array_depends(
     value: mx.array, dependencies: mx.array | Sequence[mx.array]
 ) -> mx.array:
     """Keep an array value while adding native graph evaluation dependencies."""
-    native = cast(
-        Callable[[mx.array, mx.array | Sequence[mx.array]], mx.array],
-        getattr(mx, "depends"),
-    )
-    return native(value, dependencies)
-
-
-class _SafetensorsWriter(Protocol):
-    def __call__(
-        self,
-        file: str | Path,
-        arrays: dict[str, mx.array],
-        metadata: dict[str, str] | None = None,
-    ) -> None: ...
+    return cast(_MlxBoundaries, mx).depends(value, dependencies)
 
 
 def save_safetensors(
@@ -73,12 +66,10 @@ def save_safetensors(
     metadata: dict[str, str] | None = None,
 ) -> None:
     """Write arrays and string metadata through MLX's verified file API."""
-    cast(_SafetensorsWriter, getattr(mx, "save_safetensors"))(file, arrays, metadata)
+    cast(_MlxBoundaries, mx).save_safetensors(file, arrays, metadata)
 
 
 if TYPE_CHECKING:
-    from torch import Tensor as TorchTensor
-
     from med_vlm_mlx.generate.common import PromptCacheState
     from med_vlm_mlx.generate.types import StopCriteria
     from med_vlm_mlx.utils import ThinkingBudgetCriteria
@@ -146,7 +137,7 @@ def numpy_to_mlx(value: NumpyArray, *, dtype: mx.Dtype | None = None) -> mx.arra
 
 
 type ImageSource = str | Path | Image.Image | NumpyArray | mx.array
-type InputTensor = mx.array | NumpyArray | TorchTensor
+type InputTensor = mx.array | NumpyArray
 type ProcessedInputs = dict[str, ProcessorValue]
 type StateTree = (
     mx.array
@@ -351,9 +342,7 @@ def array_int_list(value: mx.array) -> list[int]:
 
 
 def is_input_tensor(value: object) -> TypeIs[InputTensor]:
-    """Narrow native processor tensors without importing optional PyTorch."""
-    import sys
-
+    """Narrow native processor tensors."""
     if isinstance(value, mx.array):
         return True
     if isinstance(value, np.ndarray):
@@ -361,8 +350,7 @@ def is_input_tensor(value: object) -> TypeIs[InputTensor]:
             cast(np.ndarray[tuple[int, ...], np.dtype[np.generic]], value).dtype.kind
             in "buifcSU"
         )
-    tensor_type = getattr(sys.modules.get("torch"), "Tensor", None)
-    return isinstance(tensor_type, type) and isinstance(value, tensor_type)
+    return False
 
 
 def is_pixel_values(

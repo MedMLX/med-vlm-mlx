@@ -43,6 +43,10 @@ class _Factory(Protocol):
     def check_schema(self, schema: JSONObject) -> None: ...
 
 
+class _HasTokenizer(Protocol):
+    tokenizer: object
+
+
 class _Library(Protocol):
     Draft202012Validator: _Factory
     ValidationError: type[Exception]
@@ -309,7 +313,7 @@ def chat_turn(
         raise TypeError("Expected a rendered chat prompt")
     if turn.schema is not None:
         opts["logits_processors"] = [
-            required_processor(getattr(processor, "tokenizer"), turn.schema)
+            required_processor(cast(_HasTokenizer, processor).tokenizer, turn.schema)
         ]
     result = generate(
         native, cast(ProcessorLike, processor), prompt, image=images, **opts

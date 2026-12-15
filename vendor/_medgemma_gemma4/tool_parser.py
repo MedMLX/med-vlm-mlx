@@ -1,6 +1,8 @@
 import json
-
 import re
+from typing import NoReturn
+
+from med_vlm_mlx.contracts import JSONObject, JSONValue
 
 tool_call_start = "<|tool_call>"
 tool_call_end = "<tool_call|>"
@@ -8,7 +10,7 @@ tool_call_end = "<tool_call|>"
 _ESCAPE = '<|"|>'
 
 
-def _find_matching_brace(text, start):
+def _find_matching_brace(text: str, start: int) -> int:
     """Find the index of the closing '}' that matches the '{' at *start*,
     respecting nested braces/brackets and <|"|>-escaped strings."""
     depth = 0
@@ -32,7 +34,11 @@ def _find_matching_brace(text, start):
     raise ValueError("Unterminated tool argument object")
 
 
-def _parse_value(text):
+def _reject_nonfinite(token: str) -> NoReturn:
+    raise ValueError(f"Non-finite JSON constant in tool arguments: {token}")
+
+
+def _parse_value(text: str) -> JSONValue:
     """Parse a single value from gemma tool-call syntax.
 
     Handles:
@@ -63,25 +69,22 @@ def _parse_value(text):
 
     # Bare literal
     try:
-        return json.loads(text)
+        return json.loads(text, parse_constant=_reject_nonfinite)
     except (json.JSONDecodeError, ValueError):
         return text
 
 
-def _split_top_level(text, delimiter=","):
+def _split_top_level(text: str, delimiter: str = ",") -> list[str]:
     """Split *text* on *delimiter* only when not inside braces/brackets or
     <|"|>-escaped strings."""
-    parts = []
+    parts: list[str] = []
     depth = 0
     current_start = 0
     i = 0
     while i < len(text):
         if text.startswith(_ESCAPE, i):
             end_idx = text.find(_ESCAPE, i + len(_ESCAPE))
-            if end_idx == -1:
-                i = len(text)
-            else:
-                i = end_idx + len(_ESCAPE)
+            i = len(text) if end_idx == -1 else end_idx + len(_ESCAPE)
             continue
         ch = text[i]
         if ch in "{[":
@@ -98,9 +101,9 @@ def _split_top_level(text, delimiter=","):
     return parts
 
 
-def _parse_object(text):
+def _parse_object(text: str) -> JSONObject:
     """Parse the interior of a ``{...}`` block into a dict."""
-    result = {}
+    result: JSONObject = {}
     entries = _split_top_level(text, ",")
     for entry in entries:
         entry = entry.strip()
@@ -118,7 +121,7 @@ def _parse_object(text):
     return result
 
 
-def _find_top_level_colon(text):
+def _find_top_level_colon(text: str) -> int:
     """Return the index of the first ':' not inside an escape sequence."""
     i = 0
     while i < len(text):
@@ -134,13 +137,14 @@ def _find_top_level_colon(text):
     return -1
 
 
-def _parse_array(text):
+def _parse_array(text: str) -> list[JSONValue]:
     """Parse the interior of a ``[...]`` block into a list."""
     items = _split_top_level(text, ",")
     return [_parse_value(item) for item in items if item.strip()]
 
 
-def parse_tool_call(text, tools=None):
+def parse_tool_call(text: str, tools: object = None) -> dict[str, str]:
+    del tools
     text = (
         text.strip().removeprefix(tool_call_start).removesuffix(tool_call_end).strip()
     )
@@ -160,8 +164,7 @@ def parse_tool_call(text, tools=None):
         raise ValueError("Unexpected text after tool arguments")
     args_str = text[brace_start + 1 : brace_end]
 
-    arguments = _parse_object(args_str)
+    parsed = _parse_object(args_str)
     # OpenAI spec requires arguments as a JSON string, not a dict
-    if isinstance(arguments, dict):
-        arguments = json.dumps(arguments)
-    return dict(name=func_name, arguments=arguments)
+    arguments = json.dumps(parsed, allow_nan=False)
+    return {"name": func_name, "arguments": arguments}

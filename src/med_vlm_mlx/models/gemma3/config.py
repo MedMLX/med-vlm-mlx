@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from math import isqrt
-from typing import List, Optional, Self, cast
+from typing import Self, cast
 
 from med_vlm_mlx.contracts import RopeScaling
 from med_vlm_mlx.models.base import BaseModelConfig
@@ -75,7 +75,7 @@ class ModelConfig(BaseModelConfig):
     vocab_size: int = 257152
     ignore_index: int = -100
     image_token_index: int = 262144
-    eos_token_id: Optional[List[int]] = None
+    eos_token_id: list[int] | None = None
 
     @classmethod
     def from_dict(cls, params: Mapping[str, object]) -> Self:

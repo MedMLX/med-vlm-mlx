@@ -1,6 +1,5 @@
 """Rotary position embedding for the Gemma3 decoder."""
 
-from typing import Optional
 
 import mlx.nn as nn
 
@@ -11,7 +10,7 @@ def initialize_rope(
     dims: int,
     base: float,
     traditional: bool,
-    scaling_config: Optional[RopeScaling] = None,
+    scaling_config: RopeScaling | None = None,
 ) -> nn.RoPE:
     """Build Gemma3's default or linearly scaled RoPE.
 

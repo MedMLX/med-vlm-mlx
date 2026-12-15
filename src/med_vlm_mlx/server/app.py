@@ -2,6 +2,7 @@
 
 import asyncio
 import gc
+import json
 import logging
 import os
 import secrets
@@ -9,7 +10,8 @@ import time
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, List, Optional, Tuple, TypedDict
+from threading import RLock
+from typing import Annotated, TypedDict
 
 import mlx.core as mx
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
@@ -58,7 +60,7 @@ _JSON_VALUE_ADAPTER = TypeAdapter(JSONValue)
 logger = logging.getLogger("med_vlm_mlx.server")
 
 
-def _server_api_key() -> Optional[str]:
+def _server_api_key() -> str | None:
     key = os.environ.get(SERVER_API_KEY_ENV)
     return key if key else None
 
@@ -174,7 +176,7 @@ async def _preflight_stream_context_budget(
     endpoint: str,
     model: str,
     prompt: str,
-    images: Optional[list[ImageSource]] = None,
+    images: list[ImageSource] | None = None,
     args: GenerationArguments,
 ):
     """Reject over-budget streaming requests before the HTTP stream starts."""
@@ -196,13 +198,23 @@ async def _preflight_stream_context_budget(
         )
         mx.clear_cache()
         gc.collect()
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except BaseException as e:
+        metrics_store().record_failure(
+            endpoint=endpoint,
+            model=model,
+            stream=True,
+            error=type(e).__name__,
+        )
+        mx.clear_cache()
+        gc.collect()
+        raise
 
 
 def _count_thinking_tag_tokens(
     text: str,
-    thinking_start_token: Optional[str] = None,
-    thinking_end_token: Optional[str] = None,
+    thinking_start_token: str | None = None,
+    thinking_end_token: str | None = None,
 ) -> int:
     """Count tokens consumed by thinking tags (excluded from completion_tokens)."""
     count = 0
@@ -221,7 +233,7 @@ def _count_thinking_tag_tokens(
     return count
 
 
-def _decode_token(tokenizer: TokenDecoder, token_id: int) -> Tuple[str, List[int]]:
+def _decode_token(tokenizer: TokenDecoder, token_id: int) -> tuple[str, list[int]]:
     """Decode a single token id to its string + UTF-8 bytes.
 
     Decoder errors propagate so a logprob entry never reports an empty token.
@@ -234,12 +246,12 @@ def _make_logprob_content(
     tokenizer: TokenDecoder,
     token_id: int,
     logprob: float,
-    top_logprobs: Optional[List[Tuple[int, float]]] = None,
+    top_logprobs: list[tuple[int, float]] | None = None,
     top_k: int = 0,
 ) -> "ChatLogprobContent":
     """Build an OpenAI-style logprob entry for a single token."""
     token_text, token_bytes = _decode_token(tokenizer, token_id)
-    top_list: List[TopLogprob] = []
+    top_list: list[TopLogprob] = []
     if top_k > 0 and top_logprobs:
         for tid, lp in top_logprobs[:top_k]:
             t_text, t_bytes = _decode_token(tokenizer, tid)
@@ -254,6 +266,7 @@ def _make_logprob_content(
 
 # Shared mutable server runtime state.
 runtime.metrics = ServerMetricsStore()
+_MODEL_CACHE_LOCK = RLock()
 
 
 @asynccontextmanager
@@ -281,31 +294,32 @@ inference_router = APIRouter(
 
 
 def _unload_model_cache_group(cache_group: str) -> bool:
-    registry = _model_cache_registry()
-    cache = registry.for_kind(cache_group)
-    if not cache:
-        return False
+    with _MODEL_CACHE_LOCK:
+        registry = _model_cache_registry()
+        cache = registry.for_kind(cache_group)
+        if not cache:
+            return False
 
-    logger.info(
-        "Unloading %s model: %s",
-        cache_group,
-        cache.get("model_path"),
-    )
+        logger.info(
+            "Unloading %s model: %s",
+            cache_group,
+            cache.get("model_path"),
+        )
 
-    response_generator = cache.get("response_generator")
-    if response_generator is not None:
-        logger.info("Stopping response generator.")
-        response_generator.stop_and_join()
-        if runtime.response_generator is response_generator:
-            runtime.response_generator = None
+        response_generator = cache.get("response_generator")
+        if response_generator is not None:
+            logger.info("Stopping response generator.")
+            response_generator.stop_and_join()
+            if runtime.response_generator is response_generator:
+                runtime.response_generator = None
 
-    if "vision_cache" in cache:
-        cache["vision_cache"].clear()
+        if "vision_cache" in cache:
+            cache["vision_cache"].clear()
 
-    registry.pop(cache_group)
-    gc.collect()
-    mx.clear_cache()
-    return True
+        registry.pop(cache_group)
+        gc.collect()
+        mx.clear_cache()
+        return True
 
 
 def _create_response_generator(
@@ -342,43 +356,48 @@ def get_cached_model(
         raise HTTPException(
             status_code=400, detail="Only medical text generation is supported"
         )
-    registry = _model_cache_registry()
-    cached = registry.for_kind("text_generation")
-    cache_key = (
-        model_path,
-        "text_generation",
-        runtime.config.fingerprint(kinds={"text_generation"}),
-    )
-    if cached and cached.get("cache_key") == cache_key:
-        runtime.response_generator = cached.get("response_generator")
-        if "model" not in cached or "processor" not in cached or "config" not in cached:
-            raise RuntimeError("Cached medical model resources are incomplete")
-        return cached["model"], cached["processor"], cached["config"]
-    if cached:
-        _unload_model_cache_group("text_generation")
-    vision_cache = VisionFeatureCache(max_size=runtime.config.vision_cache_size)
-    worker = _create_response_generator(model_path, vision_cache)
-    ready = False
-    try:
-        model, processor, config = worker.wait_until_ready()
-        ready = True
-    finally:
-        if not ready:
-            worker.stop_and_join()
-            vision_cache.clear()
-    resources: ModelResources = {
-        "cache_key": cache_key,
-        "model_path": model_path,
-        "model": model,
-        "processor": processor,
-        "config": config,
-        "vision_cache": vision_cache,
-        "model_kind": "text_generation",
-        "response_generator": worker,
-    }
-    registry.set("text_generation", resources)
-    runtime.response_generator = worker
-    return model, processor, config
+    with _MODEL_CACHE_LOCK:
+        registry = _model_cache_registry()
+        cached = registry.for_kind("text_generation")
+        cache_key = (
+            model_path,
+            "text_generation",
+            runtime.config.fingerprint(kinds={"text_generation"}),
+        )
+        if cached and cached.get("cache_key") == cache_key:
+            runtime.response_generator = cached.get("response_generator")
+            if (
+                "model" not in cached
+                or "processor" not in cached
+                or "config" not in cached
+            ):
+                raise RuntimeError("Cached medical model resources are incomplete")
+            return cached["model"], cached["processor"], cached["config"]
+        if cached:
+            _unload_model_cache_group("text_generation")
+        vision_cache = VisionFeatureCache(max_size=runtime.config.vision_cache_size)
+        worker = _create_response_generator(model_path, vision_cache)
+        ready = False
+        try:
+            model, processor, config = worker.wait_until_ready()
+            ready = True
+        finally:
+            if not ready:
+                worker.stop_and_join()
+                vision_cache.clear()
+        resources: ModelResources = {
+            "cache_key": cache_key,
+            "model_path": model_path,
+            "model": model,
+            "processor": processor,
+            "config": config,
+            "vision_cache": vision_cache,
+            "model_kind": "text_generation",
+            "response_generator": worker,
+        }
+        registry.set("text_generation", resources)
+        runtime.response_generator = worker
+        return model, processor, config
 
 
 # Synchronous unload function for internal use
@@ -387,11 +406,12 @@ def unload_model_sync() -> bool:
 
     The worker may continue draining after its bounded join timeout.
     """
-    unloaded = False
-    for group, _ in list(_model_cache_registry().items()):
-        unloaded = _unload_model_cache_group(group) or unloaded
-    runtime.response_generator = None
-    return unloaded
+    with _MODEL_CACHE_LOCK:
+        unloaded = False
+        for group, _ in list(_model_cache_registry().items()):
+            unloaded = _unload_model_cache_group(group) or unloaded
+        runtime.response_generator = None
+        return unloaded
 
 
 _protocol_deps = ProtocolServices(
@@ -411,21 +431,19 @@ register_openai_routes(inference_router, _protocol_deps)
 )
 def models_endpoint(
     model_dir: Annotated[
-        Optional[List[str]],
-        Query(
-            description=(
-                "Additional model folder or parent containing model folders on the "
-                "server filesystem. Repeat for multiple paths. Applies only to this "
-                "request, in addition to the cache and configured model directories."
-            )
-        ),
+        list[str] | None,
+        Query(include_in_schema=False),
     ] = None,
 ):
-    """
-    Return cached and loaded models, indicating which are loaded in this process.
-
-    Inspect the shared cache, configured directories, and request-specific paths.
-    """
+    """Return cached and loaded models, indicating which are loaded in this process."""
+    if model_dir:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Client model_dir paths are disabled; "
+                "configure MLX_VLM_MODEL_PATHS on the server"
+            ),
+        )
     models = {model["id"]: model for model in _served_model_entries()}
 
     try:
@@ -442,7 +460,6 @@ def models_endpoint(
         except (OSError, RuntimeError):
             continue
     paths = [p for p in os.environ.get(MODEL_PATHS_ENV, "").split(os.pathsep) if p]
-    paths.extend(p for p in model_dir or [] if p)
     for model in discover_models(hf_cache_info, paths):
         if model["id"] not in models and model["path"] not in loaded_paths:
             models[model["id"]] = _model_info(model["id"], model["created"])
@@ -533,7 +550,11 @@ async def update_runtime_settings(request: Request):
     rejected values, the reload kinds and the new fingerprint are returned.
     """
     _require_management_api_key(request)
-    payload = _JSON_VALUE_ADAPTER.validate_python(await request.json(), strict=True)
+    try:
+        raw_body = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Body must be valid JSON") from exc
+    payload = _JSON_VALUE_ADAPTER.validate_python(raw_body, strict=True)
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="body must be a JSON object")
     op, values = _settings_operation(payload)
@@ -551,19 +572,24 @@ async def update_runtime_settings(request: Request):
     }
 
 
+def _unload_with_snapshot() -> tuple[dict[str, object], bool]:
+    with _MODEL_CACHE_LOCK:
+        snapshot = _server_runtime_snapshot()
+        unloaded_info: dict[str, object] = {
+            "model_name": snapshot["loaded_model"],
+            "models": snapshot["loaded_models"],
+        }
+        return unloaded_info, unload_model_sync()
+
+
 @app.post("/unload")
 async def unload_model_endpoint(request: Request):
     """
     Unload the currently loaded model from memory.
     """
     _require_management_api_key(request)
-    snapshot = _server_runtime_snapshot()
-    unloaded_info = {
-        "model_name": snapshot["loaded_model"],
-        "models": snapshot["loaded_models"],
-    }
-
-    if not unload_model_sync():  # Use the synchronous unload function
+    unloaded_info, unloaded = await asyncio.to_thread(_unload_with_snapshot)
+    if not unloaded:
         return {"status": "no_model_loaded", "message": "No model is currently loaded"}
 
     return {

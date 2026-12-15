@@ -12,6 +12,7 @@ from secrets import token_hex
 
 import mlx.core as mx
 import pytest
+from _medgemma_gemma4.language import LanguageModel
 from fastapi.testclient import TestClient
 from PIL import Image
 from pydantic import TypeAdapter
@@ -19,7 +20,6 @@ from pydantic import TypeAdapter
 from med_vlm_mlx import chat, load
 from med_vlm_mlx.contracts import JSONObject
 from med_vlm_mlx.models.gemma4 import TextConfig
-from _medgemma_gemma4.language import LanguageModel
 from med_vlm_mlx.prompt_utils import apply_chat_template, get_message_json
 from med_vlm_mlx.server.app import app
 from med_vlm_mlx.server.schemas import ChatResponse

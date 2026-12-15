@@ -1,26 +1,32 @@
-from typing import Optional
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Self, cast
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx.utils import tree_flatten
 
-from med_vlm_mlx.models.base import InputEmbeddingsFeatures
+if TYPE_CHECKING:
+    from mlx.utils import Tree
+
+from _medgemma_gemma4.config import ModelConfig
 from _medgemma_gemma4.experts import (
     move_expert_projection,
     split_expert_projection,
     stack_expert_projection,
 )
-from _medgemma_gemma4.config import ModelConfig
 from _medgemma_gemma4.language import LanguageModel, RMSNormNoScale
 from _medgemma_gemma4.vision import VisionModel
-
-
-def masked_scatter(input_tensor, mask, source):
-    mask_flat = mask.flatten().astype(mx.int32)
-    indices = mx.cumsum(mask_flat) - 1
-    aligned = source.flatten()[indices % source.size]
-    return mx.where(mask_flat, aligned, input_tensor.flatten()).reshape(
-        input_tensor.shape
-    )
+from med_vlm_mlx.contracts import evaluate
+from med_vlm_mlx.models.base import InputEmbeddingsFeatures, LanguageModelOutput
+from med_vlm_mlx.models.cache import (
+    BatchKVCache,
+    BatchRotatingKVCache,
+    KVCache,
+    RotatingKVCache,
+)
+from med_vlm_mlx.vision_cache import VisionFeatureCache, VisionFeatures
 
 
 def _masked_scatter_tokens(
@@ -28,21 +34,32 @@ def _masked_scatter_tokens(
 ) -> mx.array:
     """Replace masked token rows in ``[B, L, H]`` without broadcasting cumsum over H."""
     hidden = input_tensor.shape[-1]
-    src_tokens = source.reshape(-1, hidden)
+    src_tokens = mx.reshape(source, (-1, hidden))
     if src_tokens.shape[0] == 0:
         return input_tensor
-    flat_mask = token_mask.reshape(-1)
+    flat_mask = mx.reshape(token_mask, (-1,))
     indices = mx.cumsum(flat_mask.astype(mx.int32)) - 1
     aligned = src_tokens[indices % src_tokens.shape[0]]
-    return mx.where(
+    merged = mx.where(
         mx.expand_dims(flat_mask, -1),
         aligned,
-        input_tensor.reshape(-1, hidden),
-    ).reshape(input_tensor.shape)
+        mx.reshape(input_tensor, (-1, hidden)),
+    )
+    return mx.reshape(merged, input_tensor.shape)
+
+
+def _materialize_cached_features(
+    cached: VisionFeatures, dtype: mx.Dtype
+) -> mx.array:
+    if isinstance(cached, mx.array):
+        return cached.astype(dtype)
+    if not cached:
+        raise ValueError("Cached Gemma 4 image features cannot be empty")
+    return mx.concatenate([item.astype(dtype) for item in cached], axis=1)
 
 
 class MultimodalEmbedder(nn.Module):
-    """Projects soft tokens from vision/audio into language model space."""
+    """Projects soft tokens from vision into language model space."""
 
     def __init__(self, embedding_dim: int, text_hidden_size: int, eps: float = 1e-6):
         super().__init__()
@@ -73,29 +90,55 @@ class Model(nn.Module):
             text_hidden_size=config.text_config.hidden_size,
             eps=config.vision_config.rms_norm_eps,
         )
+        self._vision_cache_identity = object()
+        self._vision_cache_parameters: tuple[tuple[str, mx.array], ...] = ()
+
+    def invalidate_vision_cache(self) -> None:
+        """Invalidate cached vision features after in-place parameter mutations."""
+        self._vision_cache_identity = object()
+        self._vision_cache_parameters = ()
+
+    def update(self, parameters: dict[str, Tree[mx.array]], strict: bool = True) -> Self:
+        """Replace parameters and invalidate cached vision features."""
+        self.invalidate_vision_cache()
+        return super().update(parameters, strict=strict)
+
+    def _vision_namespace(self, dtype: mx.Dtype) -> tuple[object, ...]:
+        """Identify current vision and projection parameter objects for caching."""
+        parameters = tuple(
+            tree_flatten(
+                {
+                    "vision": self.vision_tower.parameters(),
+                    "embed_vision": self.embed_vision.parameters(),
+                }
+            )
+        )
+        previous = self._vision_cache_parameters
+        if len(previous) != len(parameters) or any(
+            old_name != name or old_weight is not weight
+            for (old_name, old_weight), (name, weight) in zip(
+                previous, parameters, strict=True
+            )
+        ):
+            self.invalidate_vision_cache()
+            self._vision_cache_parameters = parameters
+        return (self._vision_cache_identity, repr(self.config), str(dtype))
 
     def get_input_embeddings(
         self,
-        input_ids: Optional[mx.array] = None,
-        pixel_values: Optional[mx.array] = None,
-        image_position_ids: Optional[mx.array] = None,
-        pixel_values_videos: Optional[mx.array] = None,
-        video_position_ids: Optional[mx.array] = None,
-        **kwargs,
-    ):
+        input_ids: mx.array | None = None,
+        pixel_values: mx.array | list[mx.array] | None = None,
+        image_position_ids: mx.array | list[mx.array] | None = None,
+        **kwargs: object,
+    ) -> InputEmbeddingsFeatures:
+        if input_ids is None:
+            raise ValueError("Gemma 4 input_ids are required")
         inputs_embeds = self.language_model.model.embed_tokens(input_ids)
         inputs_embeds = inputs_embeds * self.language_model.model.embed_scale
 
-        video_token_id = getattr(self.config, "video_token_id", None)
-
         per_layer_inputs = None
         if self.language_model.model.hidden_size_per_layer_input:
-            image_mask_ids = input_ids == self.config.image_token_id
-            audio_mask_ids = input_ids == self.config.audio_token_id
-            mm_mask = image_mask_ids | audio_mask_ids
-            if video_token_id is not None:
-                mm_mask = mm_mask | (input_ids == video_token_id)
-            text_mask = ~mm_mask
+            text_mask = input_ids != self.config.image_token_id
             per_layer_inputs_tokens = mx.where(
                 text_mask, input_ids, mx.zeros_like(input_ids)
             )
@@ -103,105 +146,93 @@ class Model(nn.Module):
                 per_layer_inputs_tokens
             )
 
-        def _scatter(source, token_id, encode, cached_kw=None, key_kw=None):
-            if source is None or token_id is None:
-                return inputs_embeds
-            vision_cache = kwargs.get("vision_cache", None) if key_kw else None
-            cache_key = source if key_kw else None
-            cached = kwargs.get(cached_kw, None) if cached_kw else None
+        if pixel_values is not None:
+            raw_cache = kwargs.get("vision_cache")
+            vision_cache = (
+                raw_cache if isinstance(raw_cache, VisionFeatureCache) else None
+            )
+            raw_cached = kwargs.get("cached_image_features")
+            cached: VisionFeatures | None = (
+                cast(VisionFeatures, raw_cached)
+                if isinstance(raw_cached, (mx.array, Sequence))
+                else None
+            )
+            cache_key: tuple[object, ...] | None = None
             if cached is None and vision_cache is not None:
-                cached = vision_cache.get(cache_key)
+                cache_source = (
+                    (pixel_values, image_position_ids)
+                    if image_position_ids is not None
+                    else pixel_values
+                )
+                cache_key = vision_cache.cache_key(
+                    cache_source,
+                    namespace=self._vision_namespace(inputs_embeds.dtype),
+                )
+                cached = vision_cache.get_key(cache_key)
             if cached is not None:
-                features = cached.astype(inputs_embeds.dtype)
+                features = _materialize_cached_features(cached, inputs_embeds.dtype)
             else:
-                features = encode(source).astype(inputs_embeds.dtype)
+                features = self.embed_vision(
+                    self.vision_tower(pixel_values, image_position_ids)
+                ).astype(inputs_embeds.dtype)
                 if vision_cache is not None and cache_key is not None:
-                    mx.eval(features)
-                    vision_cache.put(cache_key, features)
+                    evaluate(features)
+                    vision_cache.put_key(cache_key, features)
 
-            return _masked_scatter_tokens(inputs_embeds, input_ids == token_id, features)
-
-        def _encode_vision(pixels, position_ids=None):
-            return self.embed_vision(self.vision_tower(pixels, position_ids))
-
-        def _encode_image(pixels):
-            return _encode_vision(pixels, image_position_ids)
-
-        def _encode_video(pixels):
-            return _encode_vision(pixels, video_position_ids)
-
-        inputs_embeds = _scatter(
-            pixel_values,
-            self.config.image_token_id,
-            _encode_image,
-            "cached_image_features",
-            "_image_key",
-        )
-        inputs_embeds = _scatter(
-            pixel_values_videos,
-            video_token_id,
-            _encode_video,
-            "cached_video_features",
-            "_video_key",
-        )
+            inputs_embeds = _masked_scatter_tokens(
+                inputs_embeds, input_ids == self.config.image_token_id, features
+            )
 
         return InputEmbeddingsFeatures(
             inputs_embeds=inputs_embeds, per_layer_inputs=per_layer_inputs
         )
 
     def encode_image(
-        self, pixel_values: mx.array, image_position_ids: Optional[mx.array] = None
+        self,
+        pixel_values: mx.array | list[mx.array],
+        image_position_ids: mx.array | list[mx.array] | None = None,
     ) -> mx.array:
-        """Encode pixel_values through vision_tower + embed_vision.
-
-        Returns projected image features suitable for passing as
-        cached_image_features to get_input_embeddings.
-        """
+        """Encode pixel_values through vision_tower + embed_vision."""
         image_features = self.vision_tower(pixel_values, image_position_ids)
-        image_features = self.embed_vision(image_features)
-        return image_features
+        return self.embed_vision(image_features)
 
     def __call__(
         self,
         input_ids: mx.array,
-        pixel_values: Optional[mx.array] = None,
-        mask: Optional[mx.array] = None,
-        cache: Optional[mx.array] = None,
-        **kwargs,
-    ):
+        pixel_values: mx.array | list[mx.array] | None = None,
+        mask: mx.array | None = None,
+        cache: (
+            Sequence[
+                KVCache | RotatingKVCache | BatchKVCache | BatchRotatingKVCache | None
+            ]
+            | None
+        ) = None,
+        *,
+        image_position_ids: mx.array | list[mx.array] | None = None,
+        mm_token_type_ids: mx.array | None = None,
+        token_type_ids: mx.array | None = None,
+        logits_to_keep: int | None = None,
+        **kwargs: object,
+    ) -> LanguageModelOutput:
         input_embeddings_features = self.get_input_embeddings(
             input_ids=input_ids,
             pixel_values=pixel_values,
+            image_position_ids=image_position_ids,
             **kwargs,
         )
 
-        # Forward speculative-decoding hooks straight through to the LM.
-        lm_kwargs = {
-            k: kwargs[k]
-            for k in (
-                "capture_layer_ids",
-                "hidden_sink",
-                "shared_kv_sink",
-                "return_hidden",
-                "return_shared_kv",
-                "mm_token_type_ids",
-                "token_type_ids",
-                "logits_to_keep",
-            )
-            if k in kwargs
-        }
-
-        logits = self.language_model(
-            input_ids=None,
+        return self.language_model(
+            inputs=None,
             mask=mask,
             cache=cache,
             inputs_embeds=input_embeddings_features.inputs_embeds,
             per_layer_inputs=input_embeddings_features.per_layer_inputs,
-            **lm_kwargs,
+            mm_token_type_ids=mm_token_type_ids,
+            token_type_ids=token_type_ids,
+            logits_to_keep=logits_to_keep,
         )
-        return logits
 
-    def sanitize(self, weights):
+    def sanitize(self, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         weights = dict(weights)
         prefixes = {
             k.split(".experts.")[0] + ".experts"
@@ -210,6 +241,7 @@ class Model(nn.Module):
             or ".experts.down_proj" in k
             or ".experts.0." in k
         }
+        num_experts = self.config.text_config.num_experts or 0
         for prefix in prefixes:
             for name in ("gate_proj", "up_proj", "down_proj"):
                 stack_expert_projection(
@@ -217,7 +249,7 @@ class Model(nn.Module):
                     prefix,
                     name,
                     f"{prefix}.switch_glu.{name}",
-                    self.config.text_config.num_experts,
+                    num_experts,
                 )
             split_expert_projection(
                 weights,
@@ -228,7 +260,7 @@ class Model(nn.Module):
                 weights, f"{prefix}.down_proj", f"{prefix}.switch_glu.down_proj"
             )
         use_clipped = getattr(self.config.vision_config, "use_clipped_linears", False)
-        sanitized = {}
+        sanitized: dict[str, mx.array] = {}
         for k, v in weights.items():
             # Skip clipping parameters when not used
             if any(
@@ -243,10 +275,7 @@ class Model(nn.Module):
             if "audio_tower" in k or "embed_audio" in k:
                 continue
 
-            if k.startswith("model."):
-                new_key = k[len("model.") :]
-            else:
-                new_key = k
+            new_key = k.removeprefix("model.")
 
             if new_key.startswith("language_model.") and not new_key.startswith(
                 "language_model.model."
@@ -258,12 +287,12 @@ class Model(nn.Module):
         return sanitized
 
     @property
-    def quant_predicate(self):
+    def quant_predicate(self) -> Callable[[str, nn.Module], bool | dict[str, int]]:
         return self.language_model.quant_predicate
 
     @property
-    def layers(self):
-        return self.language_model.model.layers
+    def layers(self) -> list[object]:
+        return list(self.language_model.model.layers)
 
-    def make_cache(self):
+    def make_cache(self) -> list[KVCache | RotatingKVCache]:
         return self.language_model.make_cache()

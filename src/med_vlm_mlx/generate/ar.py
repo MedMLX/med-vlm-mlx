@@ -8,16 +8,10 @@ import logging
 import os
 import time
 import warnings
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
 from typing import (
-    Callable,
-    Dict,
-    List,
-    Optional,
     Protocol,
-    Tuple,
-    Union,
     cast,
     runtime_checkable,
 )
@@ -160,32 +154,32 @@ def generate_step(
     *,
     max_tokens: int = DEFAULT_MAX_TOKENS,
     temperature: float = DEFAULT_TEMPERATURE,
-    repetition_penalty: Optional[float] = None,
-    repetition_context_size: Optional[int] = DEFAULT_REPETITION_CONTEXT_SIZE,
-    presence_penalty: Optional[float] = None,
-    presence_context_size: Optional[int] = DEFAULT_REPETITION_CONTEXT_SIZE,
-    frequency_penalty: Optional[float] = None,
-    frequency_context_size: Optional[int] = DEFAULT_REPETITION_CONTEXT_SIZE,
+    repetition_penalty: float | None = None,
+    repetition_context_size: int | None = DEFAULT_REPETITION_CONTEXT_SIZE,
+    presence_penalty: float | None = None,
+    presence_context_size: int | None = DEFAULT_REPETITION_CONTEXT_SIZE,
+    frequency_penalty: float | None = None,
+    frequency_context_size: int | None = DEFAULT_REPETITION_CONTEXT_SIZE,
     top_p: float = DEFAULT_TOP_P,
     min_p: float = DEFAULT_MIN_P,
     top_k: int = DEFAULT_TOP_K,
     top_n_sigma: float = DEFAULT_TOP_N_SIGMA,
     p_less: bool = False,
     typical_p: float = 1.0,
-    logit_bias: Optional[Dict[int, float]] = None,
-    prompt_cache: Optional[List[CacheEntry]] = None,
-    max_kv_size: Optional[int] = None,
-    kv_bits: Optional[float] = None,
+    logit_bias: dict[int, float] | None = None,
+    prompt_cache: list[CacheEntry] | None = None,
+    max_kv_size: int | None = None,
+    kv_bits: float | None = None,
     kv_group_size: int = DEFAULT_KV_GROUP_SIZE,
     quantized_kv_start: int = DEFAULT_QUANTIZED_KV_START,
-    sampler: Optional[Callable[[mx.array], mx.array]] = None,
-    logits_processors: Optional[List[Callable[[mx.array, mx.array], mx.array]]] = None,
-    prefill_step_size: Optional[int] = DEFAULT_PREFILL_STEP_SIZE,
-    seed: Optional[int] = None,
+    sampler: Callable[[mx.array], mx.array] | None = None,
+    logits_processors: list[Callable[[mx.array, mx.array], mx.array]] | None = None,
+    prefill_step_size: int | None = DEFAULT_PREFILL_STEP_SIZE,
+    seed: int | None = None,
     verbose: bool = False,
     thinking_budget_criteria: ThinkingBudgetCriteria | None = None,
     **kwargs: ModelArgument,
-) -> Generator[Tuple[int | mx.array | None, mx.array | None]]:
+) -> Generator[tuple[int | mx.array | None, mx.array | None]]:
     """
     A generator producing token ids based on the given prompt from the model.
 
@@ -213,7 +207,7 @@ def generate_step(
         min_p (float, optional): Minimum probability threshold relative to the
           highest-probability token.
         top_k (int, optional): Restrict sampling to the top-k tokens.
-        top_n_sigma (float, optional): Top-nσ sampling threshold for
+        top_n_sigma (float, optional): Top-n-sigma sampling threshold for
           ``make_sampler``.
         p_less (bool, optional): Use hyperparameter-free p-less sampling.
         typical_p (float, optional): Locally typical sampling mass; ``1.0``
@@ -301,7 +295,8 @@ def generate_step(
         processors.extend(logits_processors)
 
     y = input_ids
-    tokens = mx.array([], dtype=input_ids.dtype)
+    token_buffer: mx.array | None = None
+    token_count = 0
     target_sample_position = 0
 
     # Create the KV cache for generation
@@ -318,7 +313,7 @@ def generate_step(
     assert prompt_cache is not None
 
     def _step(y: mx.array, inputs_embeds: mx.array | None = None):
-        nonlocal tokens, kwargs, target_sample_position
+        nonlocal token_buffer, token_count, kwargs, target_sample_position
 
         step_kwargs = {
             **kwargs,
@@ -341,11 +336,23 @@ def generate_step(
 
             logits = outputs.logits[:, -1, :]
 
-            if len(processors) > 0 and len(y) > 0:
-                tokens = mx.concat([tokens, y.flatten()])
+            if len(processors) > 0 and y.size > 0:
+                flat_y = y.flatten()
+                added = flat_y.size
+                if token_buffer is None:
+                    capacity = max(added + min(max(max_tokens, 64), 1024), 256)
+                    token_buffer = mx.zeros((capacity,), dtype=flat_y.dtype)
+                elif token_count + added > token_buffer.shape[0]:
+                    capacity = max(token_buffer.shape[0] * 2, token_count + added)
+                    grown = mx.zeros((capacity,), dtype=token_buffer.dtype)
+                    grown[:token_count] = token_buffer[:token_count]
+                    token_buffer = grown
+                token_buffer[token_count : token_count + added] = flat_y
+                token_count += added
+                active_tokens = token_buffer[:token_count]
 
                 for processor in processors:
-                    logits = processor(tokens, logits)
+                    logits = processor(active_tokens, logits)
 
             quantize_cache_fn(prompt_cache)
 
@@ -512,7 +519,7 @@ def _prompt_kwarg_row(key: str, v: mx.array, row_idx: int, batch_size: int) -> m
 
 def _split_prompt_kwargs_per_row(
     prompt_kwargs: PromptInputs, batch_size: int
-) -> List[PromptInputs]:
+) -> list[PromptInputs]:
     """Normalize batched prompt kwargs into one dict per batch row.
 
     ``model.get_input_embeddings()`` commonly returns batch-sized tensors
@@ -536,10 +543,10 @@ def _split_prompt_kwargs_per_row(
 
 
 def _unpad_batch_prompts(
-    prompts: Union[mx.array, List[List[int]]],
-    attention_mask: Optional[mx.array],
-    prompt_kwargs: List[PromptInputs],
-) -> Tuple[List[List[int]], List[PromptInputs]]:
+    prompts: mx.array | list[list[int]],
+    attention_mask: mx.array | None,
+    prompt_kwargs: list[PromptInputs],
+) -> tuple[list[list[int]], list[PromptInputs]]:
     """Convert a masked dense batch to the generator's ragged row format.
 
     ``BatchGenerator`` owns prompt padding and derives cache offsets from the
@@ -580,9 +587,9 @@ def _unpad_batch_prompts(
 
     mask_rows = array_number_rows(attention_mask)
 
-    unpadded_prompts: List[List[int]] = []
+    unpadded_prompts: list[list[int]] = []
     for row_idx, (ids, row_mask, kwargs) in enumerate(
-        zip(input_rows, mask_rows, prompt_kwargs)
+        zip(input_rows, mask_rows, prompt_kwargs, strict=True)
     ):
         start = next((i for i, value in enumerate(row_mask) if bool(value)), None)
         if start is None:
@@ -644,7 +651,7 @@ def _pad_sequence_aligned_prompt_kwarg(
 
 
 def _slice_sequence_aligned_prompt_kwarg(
-    key: str, v: mx.array, start: Optional[int] = None, stop: Optional[int] = None
+    key: str, v: mx.array, start: int | None = None, stop: int | None = None
 ) -> mx.array:
     sequence_axis = 1
     slices = [slice(None)] * v.ndim
@@ -652,7 +659,7 @@ def _slice_sequence_aligned_prompt_kwarg(
     return v[tuple(slices)]
 
 
-def _concat_prompt_kwarg_rows(key: str, rows: List[mx.array]) -> mx.array:
+def _concat_prompt_kwarg_rows(key: str, rows: list[mx.array]) -> mx.array:
     return mx.concatenate(rows, axis=0)
 
 
@@ -667,16 +674,16 @@ def _pad_prompt_attention_mask(value: mx.array, left: int, right: int) -> mx.arr
 
 def _merge_prefill_prompt_kwargs(
     prompt_kwargs_list: Sequence[PromptInputs | None],
-    input_ids: List[List[int]],
-) -> Tuple[mx.array, PromptInputs]:
+    input_ids: list[list[int]],
+) -> tuple[mx.array, PromptInputs]:
     """Batch per-row prompt kwargs for a left-padded prefill forward."""
     lengths = [len(ids) for ids in input_ids]
     max_length = max(lengths)
 
-    row_embeds: List[mx.array] = []
+    row_embeds: list[mx.array] = []
     embed_dtype = None
     embed_dim = None
-    for kw, length in zip(prompt_kwargs_list, lengths):
+    for kw, length in zip(prompt_kwargs_list, lengths, strict=True):
         if not kw or kw.get("inputs_embeds") is None:
             raise ValueError("inputs_embeds is required")
         embeds = kw["inputs_embeds"]  # [1, length, D]
@@ -695,7 +702,7 @@ def _merge_prefill_prompt_kwargs(
     merged_kwargs: PromptInputs = {}
     per_row_keys: dict[str, list[mx.array]] = {}
     batch_size = len(prompt_kwargs_list)
-    for i, (kw, length) in enumerate(zip(prompt_kwargs_list, lengths)):
+    for i, (kw, length) in enumerate(zip(prompt_kwargs_list, lengths, strict=True)):
         if not kw:
             continue
         for k, v in kw.items():
@@ -705,11 +712,10 @@ def _merge_prefill_prompt_kwargs(
                 row_v = _prompt_kwarg_row(k, v, i, batch_size)
                 if k == "attention_mask_4d":
                     row_v = _pad_prompt_attention_mask(row_v, max_length - length, 0)
-                elif k in _COMPACT_PROMPT_KWARGS:
-                    row_v = _pad_sequence_aligned_prompt_kwarg(
-                        k, row_v, max_length, left=True
-                    )
-                elif _is_sequence_aligned_prompt_kwarg(k, row_v, length):
+                elif (
+                    k in _COMPACT_PROMPT_KWARGS
+                    or _is_sequence_aligned_prompt_kwarg(k, row_v, length)
+                ):
                     row_v = _pad_sequence_aligned_prompt_kwarg(
                         k, row_v, max_length, left=True
                     )
@@ -738,6 +744,21 @@ class _ExtendableCache(CacheEntry, Protocol):
     def extend(self, other: CacheEntry) -> None: ...
 
 
+@runtime_checkable
+class _HasLastTokenHook(Protocol):
+    process_last_token: object
+
+
+@runtime_checkable
+class _FilterableCacheAttr(Protocol):
+    filter: object
+
+
+@runtime_checkable
+class _CloneableProcessor(Protocol):
+    clone: object
+
+
 def _merge_cache(entry: CacheEntry) -> CacheEntry:
     merge = getattr(type(entry), "merge", None)
     if _is_batch_cache_entry(entry) or not callable(merge):
@@ -762,7 +783,10 @@ def _extend_cache(
         return cache_a
     if len(cache_a) != len(cache_b):
         raise ValueError("batch cache extension requires matching layer counts")
-    pairs = [(_merge_cache(ca), _merge_cache(cb)) for ca, cb in zip(cache_a, cache_b)]
+    pairs = [
+        (_merge_cache(ca), _merge_cache(cb))
+        for ca, cb in zip(cache_a, cache_b, strict=True)
+    ]
     for ca, cb in pairs:
         if not isinstance(ca, _ExtendableCache) or not isinstance(cb, _ExtendableCache):
             raise ValueError("Cache does not yet support batching")
@@ -870,9 +894,9 @@ class BatchResponse:
             and for debugging padding/batching behavior.
     """
 
-    texts: List[str]
+    texts: list[str]
     stats: BatchStats
-    image_sizes: Optional[List[Optional[Tuple[int, int]]]] = None
+    image_sizes: list[tuple[int, int] | None] | None = None
 
 
 @dataclass
@@ -890,8 +914,8 @@ def _sample_with_positions(
     sampler: Callable[[mx.array], mx.array],
     logprobs: mx.array,
     *,
-    row_ids: Optional[List[int]] = None,
-    positions: Optional[List[int]] = None,
+    row_ids: list[int] | None = None,
+    positions: list[int] | None = None,
 ) -> mx.array:
     sample_target = getattr(sampler, "sample_target", None)
     if callable(sample_target) and row_ids is not None and positions is not None:
@@ -936,27 +960,25 @@ class GenerationBatch:
         uid: int
         token: int | None
         token_logprob: float
-        finish_reason: Optional[str]
-        top_logprobs: Optional[List[Tuple[int, float]]] = None
+        finish_reason: str | None
+        top_logprobs: list[tuple[int, float]] | None = None
 
     def __init__(
         self,
         model: LanguageModelLike | GenerationModelLike,
-        uids: List[int],
+        uids: list[int],
         inputs: mx.array,
-        prompt_cache: List[CacheEntry],
+        prompt_cache: list[CacheEntry],
         sampler: Callable[[mx.array], mx.array],
         stop_criteria: Callable[[int], bool],
-        max_tokens: List[int],
+        max_tokens: list[int],
         top_logprobs_k: int = 0,
         greedy_sampling: bool = False,
-        token_context: Optional[List[List[int]]] = None,
-        logits_processors: Optional[
-            List[Optional[List[Callable[[mx.array, mx.array], mx.array]]]]
-        ] = None,
-        thinking_budget_criteria: Optional[
-            List[Optional[ThinkingBudgetCriteria]]
-        ] = None,
+        token_context: list[list[int]] | None = None,
+        logits_processors: (
+            list[list[Callable[[mx.array, mx.array], mx.array]] | None] | None
+        ) = None,
+        thinking_budget_criteria: list[ThinkingBudgetCriteria | None] | None = None,
     ):
         """Initialize decoding for prefilled ``uids`` from their first token.
 
@@ -1085,13 +1107,15 @@ class GenerationBatch:
                 sample_logits = logits[i : i + 1]
                 processors = self.logits_processors[i] or []
                 for processor in processors:
-                    if hasattr(processor, "process_last_token"):
-                        hook: object = getattr(processor, "process_last_token")
+                    if isinstance(processor, _HasLastTokenHook):
+                        hook = processor.process_last_token
                         if not callable(hook):
                             raise TypeError(
                                 f"'{type(hook).__name__}' object is not callable"
                             )
-                        processed: object = hook(last_tokens[i], sample_logits)
+                        processed: object = cast(
+                            Callable[[int, mx.array], object], hook
+                        )(last_tokens[i], sample_logits)
                         assert isinstance(processed, mx.array)
                         sample_logits = processed
                     else:
@@ -1168,10 +1192,8 @@ class GenerationBatch:
             self.next_top_lp,
         ]
         for c in self.prompt_cache:
-            try:
+            with contextlib.suppress(AttributeError, TypeError):
                 stack.append(c.state)
-            except (AttributeError, TypeError):
-                pass
 
         # Recursing through a local closure would retain targets in a cycle.
         while stack:
@@ -1184,7 +1206,7 @@ class GenerationBatch:
         if targets:
             evaluate(*targets)
 
-    def extend(self, other: "GenerationBatch"):
+    def extend(self, other: GenerationBatch):
         """Extend this batch with another generation batch.
 
         Cache compatibility is checked before cache or batch metadata changes.
@@ -1259,7 +1281,7 @@ class GenerationBatch:
                 self.next_top_idx = None
                 self.next_top_lp = None
 
-    def filter(self, keep: List[int]):
+    def filter(self, keep: list[int]):
         """Filter the batch to keep only the specified indices."""
         if len(keep) < len(self.uids):
             self._eval_pending_state()
@@ -1290,9 +1312,10 @@ class GenerationBatch:
         else:
             keep_arr = mx.array(keep, mx.int32)
             for c in self.prompt_cache:
-                filter_rows = getattr(c, "filter")
+                assert isinstance(c, _FilterableCacheAttr)
+                filter_rows = c.filter
                 assert callable(filter_rows)
-                filter_rows(keep_arr)
+                cast(Callable[[mx.array], object], filter_rows)(keep_arr)
             if self._next_tokens is not None:
                 self._next_tokens = self._next_tokens[keep_arr]
             if self.next_lps is not None:
@@ -1302,7 +1325,7 @@ class GenerationBatch:
                 assert self.next_top_lp is not None
                 self.next_top_lp = self.next_top_lp[keep_arr]
 
-    def next(self) -> List[Response]:
+    def next(self) -> list[Response]:
         """Generate the next batch of tokens."""
         if not self.uids:
             return []
@@ -1335,7 +1358,7 @@ class GenerationBatch:
 
             top_lp = None
             if top_idx_list is not None and top_lp_list is not None:
-                top_lp = list(zip(top_idx_list[i], top_lp_list[i]))
+                top_lp = list(zip(top_idx_list[i], top_lp_list[i], strict=True))
 
             responses.append(
                 self.Response(
@@ -1416,18 +1439,16 @@ class PromptProcessingBatch:
     def __init__(
         self,
         model: LanguageModelLike | GenerationModelLike,
-        uids: List[int],
-        input_ids: List[List[int]],
-        max_tokens: List[int],
+        uids: list[int],
+        input_ids: list[list[int]],
+        max_tokens: list[int],
         inputs_embeds: mx.array,
         prompt_kwargs: PromptInputs,
-        logits_processors: Optional[
-            List[Optional[List[Callable[[mx.array, mx.array], mx.array]]]]
-        ] = None,
-        thinking_budget_criteria: Optional[
-            List[Optional[ThinkingBudgetCriteria]]
-        ] = None,
-        prefill_step_size: Optional[int] = DEFAULT_PREFILL_STEP_SIZE,
+        logits_processors: (
+            list[list[Callable[[mx.array, mx.array], mx.array]] | None] | None
+        ) = None,
+        thinking_budget_criteria: list[ThinkingBudgetCriteria | None] | None = None,
+        prefill_step_size: int | None = DEFAULT_PREFILL_STEP_SIZE,
         kv_bits: float | None = None,
         kv_group_size: int = DEFAULT_KV_GROUP_SIZE,
         greedy_sampling: bool = False,
@@ -1447,7 +1468,7 @@ class PromptProcessingBatch:
 
         lengths = [len(ids) for ids in input_ids]
         max_length = max(lengths)
-        left_padding = [max_length - l for l in lengths]
+        left_padding = [max_length - length for length in lengths]
         self._input_ids = _left_pad_prompts(input_ids, max_length=max_length)
         self._total_prompt_tokens = sum(lengths)
         self._processed_prompt_columns: int = 0
@@ -1461,7 +1482,7 @@ class PromptProcessingBatch:
         )
         self._inputs_embeds = inputs_embeds
         self._prompt_kwargs = prompt_kwargs or {}
-        self._prompt_length_aware_keys: List[str] = []
+        self._prompt_length_aware_keys: list[str] = []
         if self._prompt_kwargs:
             prompt_batch = self._inputs_embeds.shape[0]
             prompt_len = self._inputs_embeds.shape[1]
@@ -1523,7 +1544,7 @@ class PromptProcessingBatch:
         # would otherwise skip chunking and materialize the full logits tensor.
         return self._prefill_index < len(self._prefill_sizes)
 
-    def _prompt_kwargs_for_step(self, n: Optional[int] = None) -> PromptInputs:
+    def _prompt_kwargs_for_step(self, n: int | None = None) -> PromptInputs:
         if n is None or not self._prompt_length_aware_keys:
             return self._prompt_kwargs
         out = dict(self._prompt_kwargs)
@@ -1566,7 +1587,7 @@ class PromptProcessingBatch:
         """Accumulate elapsed prompt-processing time in seconds."""
         self._prompt_time_s += max(0.0, float(elapsed_s))
 
-    def prompt_progress(self) -> List[PromptProgress]:
+    def prompt_progress(self) -> list[PromptProgress]:
         """Return per-request prompt token counts and throughput.
 
         Rows report their own unpadded token count against the accumulated
@@ -1582,7 +1603,7 @@ class PromptProcessingBatch:
                 prompt_time=self._prompt_time_s,
             )
             for uid, prompt_tokens in zip(
-                self._prompt_uids, self._prompt_tokens_per_row
+                self._prompt_uids, self._prompt_tokens_per_row, strict=True
             )
         ]
 
@@ -1663,10 +1684,8 @@ class PromptProcessingBatch:
         # the first decode step does not inherit the full lazy prefill graph.
         cache_states: list[StateView] = []
         for c in self.prompt_cache:
-            try:
+            with contextlib.suppress(AttributeError, TypeError):
                 cache_states.append(c.state)
-            except (AttributeError, TypeError):
-                pass
         eval_targets: list[StateView] = [first_tokens]
         if cache_states:
             eval_targets.append(cache_states)
@@ -1703,20 +1722,18 @@ class BatchGenerator:
         processor: ProcessorLike | TokenizerLike,
         *,
         max_tokens: int = DEFAULT_MAX_TOKENS,
-        stop_tokens: Optional[set[int]] = None,
-        sampler: Optional[Callable[[mx.array], mx.array]] = None,
+        stop_tokens: set[int] | None = None,
+        sampler: Callable[[mx.array], mx.array] | None = None,
         completion_batch_size: int = DEFAULT_COMPLETION_BATCH_SIZE,
         prefill_batch_size: int = DEFAULT_PREFILL_BATCH_SIZE,
-        prefill_step_size: Optional[int] = DEFAULT_PREFILL_STEP_SIZE,
+        prefill_step_size: int | None = DEFAULT_PREFILL_STEP_SIZE,
         prompt_cache: list[CacheEntry] | None = None,
         kv_bits: float | None = None,
         kv_group_size: int = DEFAULT_KV_GROUP_SIZE,
         quantized_kv_start: int = DEFAULT_QUANTIZED_KV_START,
         compute_logprobs: bool = True,
         top_logprobs_k: int = 0,
-        logits_processors: Optional[
-            List[Callable[[mx.array, mx.array], mx.array]]
-        ] = None,
+        logits_processors: list[Callable[[mx.array, mx.array], mx.array]] | None = None,
         stream: mx.Stream | mx.ThreadLocalStream | None = None,
         greedy_sampling: bool = False,
     ):
@@ -1759,10 +1776,11 @@ class BatchGenerator:
             top_logprobs_k=self.top_logprobs_k,
             greedy_sampling=self.greedy_sampling,
         )
-        self._prompt_batch: Optional[PromptProcessingBatch] = None
+        self._prompt_batch: PromptProcessingBatch | None = None
         self._unprocessed_sequences: list[PendingSequence] = []
 
         self._prompt_tokens_counter = 0
+        mx.reset_peak_memory()
         self._prompt_time_counter: float = 0
         self._gen_tokens_counter = 0
         self._steps_counter = 0
@@ -1789,15 +1807,13 @@ class BatchGenerator:
     def insert(
         self,
         prompts: mx.array | list[list[int]],
-        max_tokens: Union[List[int], int, None] = None,
-        prompt_kwargs: Optional[List[PromptInputs]] = None,
-        logits_processors: Optional[
-            List[Optional[List[Callable[[mx.array, mx.array], mx.array]]]]
-        ] = None,
-        thinking_budget_criteria: Optional[
-            List[Optional[ThinkingBudgetCriteria]]
-        ] = None,
-        attention_mask: Optional[mx.array] = None,
+        max_tokens: list[int] | int | None = None,
+        prompt_kwargs: list[PromptInputs] | None = None,
+        logits_processors: (
+            list[list[Callable[[mx.array, mx.array], mx.array]] | None] | None
+        ) = None,
+        thinking_budget_criteria: list[ThinkingBudgetCriteria | None] | None = None,
+        attention_mask: mx.array | None = None,
     ):
         """Queue prompts, consuming tokenizer padding metadata when provided.
 
@@ -1832,6 +1848,7 @@ class BatchGenerator:
             prompt_kwargs,
             logits_processors,
             thinking_budget_criteria,
+            strict=True,
         ):
             self._unprocessed_sequences.append((self.uid_count, p, m, kw, lp, tc))
             uids.append(self.uid_count)
@@ -1852,13 +1869,16 @@ class BatchGenerator:
                     return True
 
             # Being prefilled
-            if self._prompt_batch is not None and uid in self._prompt_batch.uids:
-                if len(self._prompt_batch.uids) == 1:
-                    self._prompt_batch.uids = []
-                    self._prompt_batch.prompt_cache = []
-                    self._prompt_batch = None
-                    mx.clear_cache()
-                    return True
+            if (
+                self._prompt_batch is not None
+                and uid in self._prompt_batch.uids
+                and len(self._prompt_batch.uids) == 1
+            ):
+                self._prompt_batch.uids = []
+                self._prompt_batch.prompt_cache = []
+                self._prompt_batch = None
+                mx.clear_cache()
+                return True
 
             # Already decoding.
             if uid in self._generation_batch.uids:
@@ -1913,7 +1933,7 @@ class BatchGenerator:
     @staticmethod
     def _prompt_batch_progress(
         prompt_batch: PromptProcessingBatch,
-    ) -> List[PromptProgress]:
+    ) -> list[PromptProgress]:
         progress = getattr(prompt_batch, "prompt_progress", None)
         if callable(progress):
             result = progress()
@@ -2055,18 +2075,18 @@ class BatchGeneratorOptions(TypedDict, total=False, closed=True):
     """Options accepted by :func:`batch_generate` and ``BatchGenerator``."""
 
     max_tokens: int
-    stop_tokens: Optional[set[int]]
-    sampler: Optional[Callable[[mx.array], mx.array]]
+    stop_tokens: set[int] | None
+    sampler: Callable[[mx.array], mx.array] | None
     completion_batch_size: int
     prefill_batch_size: int
-    prefill_step_size: Optional[int]
+    prefill_step_size: int | None
     prompt_cache: list[CacheEntry] | None
     kv_bits: float | None
     kv_group_size: int
     quantized_kv_start: int
     compute_logprobs: bool
     top_logprobs_k: int
-    logits_processors: Optional[List[Callable[[mx.array, mx.array], mx.array]]]
+    logits_processors: list[Callable[[mx.array, mx.array], mx.array]] | None
     stream: mx.Stream | mx.ThreadLocalStream | None
     greedy_sampling: bool
 
@@ -2074,9 +2094,9 @@ class BatchGeneratorOptions(TypedDict, total=False, closed=True):
 def batch_generate(
     model: GenerationModelLike,
     processor: ProcessorLike,
-    images: Union[str, List[str], None] = None,
-    prompts: Optional[List[str]] = None,
-    max_tokens: Union[int, List[int]] = 128,
+    images: str | list[str] | None = None,
+    prompts: list[str] | None = None,
+    max_tokens: int | list[int] = 128,
     verbose: bool = False,
     group_by_shape: bool = True,
     track_image_sizes: bool = True,
@@ -2168,6 +2188,7 @@ def batch_generate(
         grouped_indices = {shape: list(range(len(processed_images)))}
 
     # Process each shape group
+    mx.reset_peak_memory()
     all_texts: list[str | None] = [None] * len(prompts)
     all_image_sizes: list[tuple[int, int] | None] = [None] * len(prompts)
     total_stats = BatchStats()
@@ -2264,7 +2285,8 @@ def batch_generate(
     if verbose:
         print(f"[batch_generate] Finished processing {len(prompts)} samples")
         print(
-            f"[batch_generate] Prompt: {total_stats.prompt_tokens} tokens, {total_stats.prompt_tps:.3f} tokens-per-sec"
+            f"[batch_generate] Prompt: {total_stats.prompt_tokens} tokens, "
+            f"{total_stats.prompt_tps:.3f} tokens-per-sec"
         )
         print(
             f"[batch_generate] Generation: {total_stats.generation_tokens} tokens, "
@@ -2282,11 +2304,11 @@ def batch_generate(
 def _clone_or_share_logits_processor(
     processor: Callable[[mx.array, mx.array], mx.array],
 ) -> Callable[[mx.array, mx.array], mx.array]:
-    if hasattr(processor, "clone"):
-        clone = getattr(processor, "clone")
+    if isinstance(processor, _CloneableProcessor):
+        clone = processor.clone
         assert callable(clone)
         # User callback factories preserve the callback's two-array contract.
-        cloned = clone()
+        cloned = cast(Callable[[], object], clone)()
         if not callable(cloned):
             raise TypeError("Logits processor clone() must return a callable")
         return cast(Callable[[mx.array, mx.array], mx.array], cloned)
@@ -2303,12 +2325,12 @@ def _clone_or_share_logits_processor(
 def _generate_batch[ImageT: ImageSource](
     model: GenerationModelLike,
     processor: ProcessorLike | TokenizerLike,
-    prompts: List[str],
+    prompts: list[str],
     images: list[ImageT] | None = None,
-    max_tokens: Union[int, List[int]] = 100,
+    max_tokens: int | list[int] = 100,
     verbose: bool = False,
     **kwargs: Unpack[BatchGenerationOptions],
-) -> Tuple[List[str], BatchStats]:
+) -> tuple[list[str], BatchStats]:
 
     batch_size = len(prompts)
     logits_processors: (
@@ -2346,7 +2368,8 @@ def _generate_batch[ImageT: ImageSource](
         image_token_index=image_token_index,
         resize_shape=resize_shape,
         add_special_tokens=add_special_tokens,
-        pad_to_uniform_size=False,  # Since images are pre-grouped by shape, they're already uniform size
+        # Pre-grouped by shape, so images already share one uniform size.
+        pad_to_uniform_size=False,
     )
     input_ids = inputs.get("input_ids", None)
     pixel_values = inputs.get("pixel_values", None)
