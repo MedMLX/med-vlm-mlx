@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+from typing import cast
 
 import mlx.core as mx
 import uvicorn
+from medmlx_core.runtime import apply_default_cache_limit
+from medmlx_core.typing import MlxRuntime
 
-from med_vlm_mlx._runtime import apply_default_cache_limit
 from med_vlm_mlx.server.model_discovery import MODEL_PATHS_ENV
 from med_vlm_mlx.server.runtime import runtime
 from med_vlm_mlx.server.runtime_config import RuntimeConfig
@@ -89,7 +91,7 @@ def main() -> None:
             "The medical server requires an Apple Silicon Mac with Metal"
         )
     mx.set_default_device(mx.gpu)
-    apply_default_cache_limit()
+    apply_default_cache_limit(cast(MlxRuntime, mx))
     configure_server(args)
     uvicorn.run(
         "med_vlm_mlx.server.app:app",

@@ -74,15 +74,17 @@ from med_vlm_mlx.vision_cache import VisionFeatureCache
 
 
 class _VisionMasks(Protocol):
+    # Positional: Transformers renamed the cache parameter from
+    # ``past_key_values`` to ``cache`` within the supported 5.x range.
     def __call__(
         self,
-        *,
         config: object,
         inputs_embeds: torch.Tensor,
         attention_mask: torch.Tensor | None,
-        past_key_values: None,
+        cache: None,
         position_ids: torch.Tensor | None,
         block_sequence_ids: torch.Tensor,
+        /,
     ) -> dict[str, torch.Tensor | None]: ...
 
 
@@ -530,12 +532,12 @@ def reference_logits(
     embeds = torch.tensor(host(unscaled_embeds) * scaler.item())
     token_types = torch_ids(ids == 63)
     masks = create_masks_for_vision_model(
-        config=pair.reference.config,
-        inputs_embeds=embeds,
-        attention_mask=torch_ids(mask),
-        past_key_values=None,
-        position_ids=torch.arange(ids.shape[1]).reshape(1, -1),
-        block_sequence_ids=get_block_sequence_ids_for_mask(token_types),
+        pair.reference.config,
+        embeds,
+        torch_ids(mask),
+        None,
+        torch.arange(ids.shape[1]).reshape(1, -1),
+        get_block_sequence_ids_for_mask(token_types),
     )
     with torch.no_grad():
         expected = pair.reference(
@@ -1127,14 +1129,12 @@ def test_gemma_complete_vision_to_logits_matches_transformers(pair: GemmaPair) -
         reference_features = image_features.pooler_output.numpy()
     assert_close(projected, reference_features, "image_features")
     torch_masks = create_masks_for_vision_model(
-        config=pair.reference.config,
-        inputs_embeds=torch.zeros((1, ids.shape[1], 16)),
-        attention_mask=torch_ids(mask),
-        past_key_values=None,
-        position_ids=torch.arange(ids.shape[1]).reshape(1, -1),
-        block_sequence_ids=get_block_sequence_ids_for_mask(
-            torch.tensor(host(ids == 63))
-        ),
+        pair.reference.config,
+        torch.zeros((1, ids.shape[1], 16)),
+        torch_ids(mask),
+        None,
+        torch.arange(ids.shape[1]).reshape(1, -1),
+        get_block_sequence_ids_for_mask(torch.tensor(host(ids == 63))),
     )
     actual_mask = host(image_attention_mask(ids, mask, 63))
     full_mask = torch_masks["full_attention"]

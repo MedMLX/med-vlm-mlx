@@ -8,7 +8,7 @@ from mlx.nn import RMSNorm
 
 from _medgemma_gemma4.config import TextConfig
 from _medgemma_gemma4.rope import initialize_rope
-from med_vlm_mlx.contracts import JSONValue
+from med_vlm_mlx.contracts import JSONValue, ModelArgument
 from med_vlm_mlx.models.base import (
     LanguageModelOutput,
     create_attention_mask,
@@ -853,7 +853,15 @@ class LanguageModel(nn.Module):
         mm_token_type_ids: mx.array | None = None,
         token_type_ids: mx.array | None = None,
         logits_to_keep: int | None = None,
+        **kwargs: ModelArgument,
     ) -> LanguageModelOutput:
+        """Run the decoder and project hidden states to vocabulary logits.
+
+        Generation forwards its whole per-request input set (attention masks,
+        vision caches, processor outputs) to every forward call, as it does for
+        Gemma 3. Inputs this decoder does not read arrive in ``kwargs`` and are
+        ignored.
+        """
         out = self.model(
             inputs,
             inputs_embeds=inputs_embeds,

@@ -33,7 +33,11 @@ from med_vlm_mlx.generate.ar import generate_step
 from med_vlm_mlx.generate.common import GenerationResult
 from med_vlm_mlx.generate.types import ProcessorLike, TokenEncoder, TokenizerLike
 from med_vlm_mlx.models.base import InputEmbeddingsFeatures, LanguageModelOutput
-from med_vlm_mlx.models.protocols import GenerationConfigLike, GenerationModelLike
+from med_vlm_mlx.models.protocols import (
+    GenerationConfigLike,
+    GenerationModelLike,
+    require_generation_model,
+)
 from med_vlm_mlx.server.app import app, get_cached_model, unload_model_sync
 from med_vlm_mlx.server.generation import (
     GenerationArguments,
@@ -257,6 +261,33 @@ def test_generate_step_logits_processor_and_buffer_growth() -> None:
     assert len(observed_histories) == steps + 1
     assert observed_histories[0] == [0]
     assert observed_histories[steps - 1] == [0, *expected[:-1]]
+
+
+def test_gemma4_chunked_prefill_matches_one_forward_pass() -> None:
+    """Gemma 4 prefills a long prompt in chunks, with session inputs, to the full logits."""
+    mx.random.seed(0)
+    model = _tiny_gemma4_model()
+    ids = mx.array([[2, 5, 7, 11, 13, 17, 19, 23, 3]], dtype=mx.int32)
+    logits = model(ids).logits[0, -1]
+    expected = logits - mx.logsumexp(logits)
+    # A step of 3 splits the nine-token prompt into chunks of 3, 3 and 2,
+    # crossing the four-token sliding window before the final token.
+    token, logprobs = next(
+        generate_step(
+            ids,
+            require_generation_model(model),
+            None,
+            None,
+            max_tokens=1,
+            temperature=0.0,
+            prefill_step_size=3,
+            # Sessions and the server pass their caches with every request.
+            vision_cache=VisionFeatureCache(),
+        )
+    )
+    assert isinstance(logprobs, mx.array)
+    assert [token] == array_int_list(mx.argmax(expected, keepdims=True))
+    assert mx.allclose(logprobs, expected, atol=1e-5).item()
 
 
 def _make_fast_tokenizer(tmp_path: Path) -> PreTrainedTokenizerFast:

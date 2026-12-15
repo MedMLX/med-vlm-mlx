@@ -453,7 +453,6 @@ def generate_step(
                         inputs=input_ids[:, :n_to_process],
                         inputs_embeds=inputs_embeds[:, :n_to_process],
                         cache=prompt_cache,
-                        n_to_process=n_to_process,
                         **chunk_kwargs,
                     )
                     del chunk_output
@@ -1567,7 +1566,6 @@ class PromptProcessingBatch:
             self._input_ids[:, :n],
             cache=self.prompt_cache,
             inputs_embeds=self._inputs_embeds[:, :n],
-            n_to_process=n,
             **prompt_kwargs,
         )
         async_evaluate([c.state for c in self.prompt_cache])

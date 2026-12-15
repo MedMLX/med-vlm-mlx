@@ -42,6 +42,8 @@ source .venv/bin/activate
 uv pip install "med-vlm-mlx>=0.5.1"
 ```
 
+Install `"med-vlm-mlx[server]>=0.5.1"` instead to add the HTTP server.
+
 The package imports as `med_vlm_mlx` and registers `medgemma` and `medgemma-2`
 directly with MedMLX, so it installs alongside upstream `mlx-vlm` and other
 MedMLX runtimes without namespace collisions.
@@ -78,7 +80,7 @@ These image-text checkpoints are subject to the
 | :--- | :--- |
 | `med-vlm-mlx generate` | Generate text from a prompt and optional images |
 | `med-vlm-mlx convert` | Convert or quantize a Gemma 3 checkpoint to MLX |
-| `med-vlm-mlx server` | Serve an OpenAI-compatible HTTP API |
+| `med-vlm-mlx server` | Serve an OpenAI-compatible HTTP API (`server` extra) |
 
 `python -m med_vlm_mlx {generate,convert,server}` calls the same entry points; add
 `--help` for every option. `generate` takes:
@@ -177,7 +179,10 @@ To test all three interfaces, set `MEDGEMMA2_E4B_WEIGHTS` and
 
 ### HTTP server
 
+The server needs the `server` extra (FastAPI and Uvicorn).
+
 ```bash
+uv pip install "med-vlm-mlx[server]>=0.5.1"
 med-vlm-mlx server --host 127.0.0.1 --port 8080 --model medgemma
 
 curl http://127.0.0.1:8080/v1/chat/completions \

@@ -173,12 +173,10 @@ def _validate_run_inputs(
 @measure_stage("loading")
 def _open_session(checkpoint: Path) -> Session:
     try:
-        from med_vlm_mlx._runtime import apply_default_cache_limit
         from med_vlm_mlx.session import Session
     except ImportError as error:
         raise MissingDependencyError(str(error)) from error
     try:
-        apply_default_cache_limit()
         return Session(checkpoint, strict=True, local_files_only=True)
     except InvalidInputError:
         raise

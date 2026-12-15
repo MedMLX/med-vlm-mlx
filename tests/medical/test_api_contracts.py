@@ -397,7 +397,7 @@ def test_medmlx_plugin_validates_writes_artifacts_and_supports_cohort(
 
 
 def test_core_works_without_server_extra_and_server_entrypoint_guides_install() -> None:
-    """Core imports/CLI work without server extras; server raises MissingDependencyError."""
+    """Core imports/CLI work without server extras; server names the extra it needs."""
     script = """
 import importlib, importlib.abc, sys
 from medmlx_core.errors import MissingDependencyError
@@ -420,20 +420,27 @@ import med_vlm_mlx.session
 sys.argv = ["med-vlm-mlx", "--help"]
 cli_main.main()
 
-for action in (
-    lambda: importlib.import_module("med_vlm_mlx.server"),
-    lambda: (setattr(sys, "argv", ["med-vlm-mlx", "server"]), cli_main.main()),
-):
-    try:
-        action()
-    except MissingDependencyError as err:
-        assert isinstance(err, ImportError)
-        assert "med-vlm-mlx[server]" in str(err)
-        assert err.extra == "server"
-    else:
-        raise AssertionError("Expected MissingDependencyError when server extra is absent")
+try:
+    importlib.import_module("med_vlm_mlx.server")
+except MissingDependencyError as err:
+    assert isinstance(err, ImportError)
+    assert "med-vlm-mlx[server]" in str(err)
+    assert err.extra == "server"
+else:
+    raise AssertionError("Expected MissingDependencyError when server extra is absent")
+
+sys.argv = ["med-vlm-mlx", "server"]
+cli_main.main()
 """
-    subprocess.run([sys.executable, "-c", script], check=True)
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=False
+    )
+    # Other libraries may log import warnings first; the error itself is one line.
+    assert result.returncode == 1
+    assert "Traceback" not in result.stderr
+    line = result.stderr.splitlines()[-1]
+    assert line.startswith("med-vlm-mlx: MissingDependencyError: ")
+    assert "med-vlm-mlx[server]" in line
 
 
 def test_medmlx_reuse_cache_reuses_same_image_and_isolates_different_images(
@@ -531,41 +538,3 @@ def test_medmlx_reuse_cache_reuses_same_image_and_isolates_different_images(
             max_new_tokens=2,
         )
         assert fourth["details"]["cached_tokens"] == 0
-
-
-def test_apply_default_cache_limit_honors_core_and_env_policy(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """_runtime.apply_default_cache_limit delegates to medmlx_core when present and honors env."""
-    from medmlx_core import runtime as medmlx_runtime
-
-    from med_vlm_mlx._runtime import apply_default_cache_limit
-
-    seen: list[object] = []
-
-    def fake_core_apply(runtime_mx: object) -> int:
-        seen.append(runtime_mx)
-        return 256 << 20
-
-    monkeypatch.setattr(
-        medmlx_runtime, "apply_default_cache_limit", fake_core_apply, raising=False
-    )
-    assert apply_default_cache_limit() == 256 << 20
-    assert seen == [mx]
-
-    # When running against medmlx-core 0.3.7 (without apply_default_cache_limit), honor env policy.
-    monkeypatch.delattr(medmlx_runtime, "apply_default_cache_limit", raising=False)
-    previous = mx.set_cache_limit(1 << 30)
-    try:
-        monkeypatch.setenv("MEDMLX_MLX_CACHE_LIMIT_MB", "128")
-        assert apply_default_cache_limit() == 128 << 20
-        monkeypatch.setenv("MEDMLX_MLX_CACHE_LIMIT_MB", "unlimited")
-        assert apply_default_cache_limit() is None
-        monkeypatch.setenv("MEDMLX_MLX_CACHE_LIMIT_MB", "not-a-number")
-        with pytest.raises(InvalidInputError, match="MEDMLX_MLX_CACHE_LIMIT_MB"):
-            apply_default_cache_limit()
-        monkeypatch.setenv("MEDMLX_MLX_CACHE_LIMIT_MB", "٢٥٦")
-        with pytest.raises(InvalidInputError, match="MEDMLX_MLX_CACHE_LIMIT_MB"):
-            apply_default_cache_limit()
-    finally:
-        mx.set_cache_limit(previous)
