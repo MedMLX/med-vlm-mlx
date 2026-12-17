@@ -52,7 +52,8 @@ class VisionFeatureCache:
         self.current_bytes = 0
         self._cache: OrderedDict[tuple[object, ...], VisionFeatures] = OrderedDict()
 
-    def _make_key(self, image_source: ImageKeySource) -> tuple[object, ...]:
+    @classmethod
+    def _make_key(cls, image_source: ImageKeySource) -> tuple[object, ...]:
         """Derive a structural key for supported image sources."""
         if image_source is None:
             return ("none",)
@@ -91,16 +92,17 @@ class VisionFeatureCache:
                 image_source.dtype.name,
                 hashlib.sha256(data).digest(),
             )
-        return ("sequence", tuple(self._make_key(img) for img in image_source))
+        return ("sequence", tuple(cls._make_key(img) for img in image_source))
 
+    @classmethod
     def cache_key(
-        self,
+        cls,
         image_source: ImageKeySource,
         *,
         namespace: Hashable | None = None,
     ) -> tuple[object, ...]:
         """Build the namespaced lookup key once so callers can probe and insert once."""
-        return (namespace, self._make_key(image_source))
+        return (namespace, cls._make_key(image_source))
 
     def get_key(self, key: tuple[object, ...]) -> VisionFeatures | None:
         """Look up cached features by a key previously built with :meth:`cache_key`."""
