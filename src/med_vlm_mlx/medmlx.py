@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Self, cast
 
-from medmlx_core.declarations import InputOption, ModelDeclaration
+from medmlx_core.declarations import EstimateImage, InputOption, ModelDeclaration
 from medmlx_core.errors import (
     AssetNotReadyError,
     InvalidInputError,
@@ -37,6 +38,13 @@ _ARCHITECTURES: dict[str, str] = {
     "medgemma": "gemma3",
     "medgemma-2": "gemma4",
 }
+# Measured peak MLX memory in decimal GB from the README memory table.
+_VARIANT_PEAK_GB: dict[str, float] = {
+    "gemma3-4b": 4.5,
+    "gemma3-27b": 18.0,
+    "gemma4-e4b": 6.6,
+    "gemma4-26b-a4b": 16.9,
+}
 _INPUT_REQUIREMENTS: list[InputOption] = [
     {"images": {"image_path": {"modality": modality}}}
     for modality in (
@@ -55,6 +63,8 @@ MEDGEMMA: ModelDeclaration = {
     "label": "MedGemma",
     "task": "report-generation",
     "run": "med_vlm_mlx.medmlx:run",
+    "validate_arguments": "med_vlm_mlx.medmlx:validate_arguments",
+    "estimate_peak_bytes": "med_vlm_mlx.medmlx:estimate_peak_bytes",
     "input_requirements": _INPUT_REQUIREMENTS,
     "cohort": "med_vlm_mlx.medmlx:load_model",
     "summary": "Generate text from a local PNG or JPEG with MedGemma 1 or 1.5 (Gemma 3).",
@@ -73,6 +83,8 @@ MEDGEMMA_2: ModelDeclaration = {
     "label": "MedGemma 2",
     "task": "report-generation",
     "run": "med_vlm_mlx.medmlx:run",
+    "validate_arguments": "med_vlm_mlx.medmlx:validate_arguments",
+    "estimate_peak_bytes": "med_vlm_mlx.medmlx:estimate_peak_bytes",
     "input_requirements": _INPUT_REQUIREMENTS,
     "cohort": "med_vlm_mlx.medmlx:load_model",
     "summary": "Generate text from a local PNG or JPEG with MedGemma 2 E4B or 26B-A4B (Gemma 4).",
@@ -85,6 +97,42 @@ MEDGEMMA_2: ModelDeclaration = {
         "output_dir": "report",
     },
 }
+
+
+def estimate_peak_bytes(
+    *,
+    arguments: Mapping[str, object],
+    images: Sequence[EstimateImage],
+    device: Mapping[str, object],
+) -> int | None:
+    """Estimate peak MLX memory in bytes from the local checkpoint config.json."""
+    del images, device
+    weights_path = arguments.get("weights_path")
+    if not isinstance(weights_path, str | Path) or not str(weights_path).strip():
+        return None
+    try:
+        config_path = Path(weights_path).expanduser() / "config.json"
+        raw_config: object = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    match raw_config:
+        case {
+            "model_type": "gemma4",
+            "text_config": {"num_experts": int() as num_experts},
+        } if not isinstance(num_experts, bool) and num_experts > 0:
+            variant = "gemma4-26b-a4b"
+        case {"model_type": "gemma4"}:
+            variant = "gemma4-e4b"
+        case {
+            "model_type": "gemma3",
+            "text_config": {"hidden_size": int() as hidden_size},
+        } if not isinstance(hidden_size, bool) and hidden_size >= 4096:
+            variant = "gemma3-27b"
+        case {"model_type": "gemma3"}:
+            variant = "gemma3-4b"
+        case _:
+            return None
+    return round(_VARIANT_PEAK_GB[variant] * 1_000_000_000)
 
 
 def _expected_architecture(model: str) -> str:
@@ -142,6 +190,54 @@ def _image_stamp(image: Path) -> _ImageStamp:
     )
 
 
+def _validate_options(
+    prompt: object,
+    max_new_tokens: object,
+    overwrite: object,
+    reuse_cache: object,
+) -> None:
+    """Check pure MedGemma text and generation options without reading files."""
+    if not isinstance(overwrite, bool):
+        raise InvalidInputError("overwrite must be a boolean")
+    if not isinstance(reuse_cache, bool):
+        raise InvalidInputError("reuse_cache must be a boolean")
+    if (
+        not isinstance(max_new_tokens, int)
+        or isinstance(max_new_tokens, bool)
+        or not 1 <= max_new_tokens <= 2048
+    ):
+        raise InvalidInputError("max_new_tokens must be an integer in [1, 2048]")
+    if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 16384:
+        raise InvalidInputError(
+            "prompt must contain nonblank text of at most 16384 characters"
+        )
+
+
+def validate_arguments(
+    *,
+    prompt: object,
+    max_new_tokens: object = 2000,
+    overwrite: object = False,
+    reuse_cache: object = False,
+    model: object = None,
+    image_path: object = None,
+    **_: object,
+) -> None:
+    """Check MedGemma options and image suffix without touching the filesystem."""
+    if model is not None:
+        if not isinstance(model, str):
+            raise InvalidInputError(
+                f"model must be one of {', '.join(_ARCHITECTURES)}: {model!r}"
+            )
+        _expected_architecture(model)
+    _validate_options(prompt, max_new_tokens, overwrite, reuse_cache)
+    if image_path is not None:
+        if not isinstance(image_path, str | Path):
+            raise InvalidInputError("image_path must be a local PNG or JPEG file")
+        if Path(image_path).suffix.lower() not in IMAGE_SUFFIXES:
+            raise InvalidInputError("image_path must be a local PNG or JPEG file")
+
+
 def _validate_run_inputs(
     image_path: PathLike,
     prompt: str,
@@ -152,23 +248,7 @@ def _validate_run_inputs(
     *,
     reuse_cache: bool = False,
 ) -> tuple[Path, Path]:
-    if type(cast(object, overwrite)) is not bool:
-        raise InvalidInputError("overwrite must be a boolean")
-    if type(cast(object, reuse_cache)) is not bool:
-        raise InvalidInputError("reuse_cache must be a boolean")
-    if (
-        type(cast(object, max_new_tokens)) is not int
-        or not 1 <= max_new_tokens <= 2048
-    ):
-        raise InvalidInputError("max_new_tokens must be an integer in [1, 2048]")
-    if (
-        not isinstance(cast(object, prompt), str)
-        or not prompt.strip()
-        or len(prompt) > 16384
-    ):
-        raise InvalidInputError(
-            "prompt must contain nonblank text of at most 16384 characters"
-        )
+    _validate_options(prompt, max_new_tokens, overwrite, reuse_cache)
     image = input_file("image_path", image_path)
     if image.suffix.lower() not in IMAGE_SUFFIXES:
         raise InvalidInputError("image_path must be an existing local PNG or JPEG file")
@@ -426,6 +506,8 @@ __all__ = [
     "MEDGEMMA",
     "MEDGEMMA_2",
     "MedGemmaModel",
+    "estimate_peak_bytes",
     "load_model",
     "run",
+    "validate_arguments",
 ]
