@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Self, cast
 
-from medmlx_core.declarations import ModelDeclaration
+from medmlx_core.declarations import InputOption, ModelDeclaration
 from medmlx_core.errors import (
     AssetNotReadyError,
     InvalidInputError,
@@ -37,12 +37,25 @@ _ARCHITECTURES: dict[str, str] = {
     "medgemma": "gemma3",
     "medgemma-2": "gemma4",
 }
+_INPUT_REQUIREMENTS: list[InputOption] = [
+    {"images": {"image_path": {"modality": modality}}}
+    for modality in (
+        "X-ray",
+        "CT",
+        "MRI",
+        "dermatology",
+        "ophthalmology",
+        "fundus",
+        "histopathology",
+    )
+]
 
 MEDGEMMA: ModelDeclaration = {
     "id": "medgemma",
     "label": "MedGemma",
     "task": "report-generation",
     "run": "med_vlm_mlx.medmlx:run",
+    "input_requirements": _INPUT_REQUIREMENTS,
     "cohort": "med_vlm_mlx.medmlx:load_model",
     "summary": "Generate text from a local PNG or JPEG with MedGemma 1 or 1.5 (Gemma 3).",
     "setup_supported": False,
@@ -60,6 +73,7 @@ MEDGEMMA_2: ModelDeclaration = {
     "label": "MedGemma 2",
     "task": "report-generation",
     "run": "med_vlm_mlx.medmlx:run",
+    "input_requirements": _INPUT_REQUIREMENTS,
     "cohort": "med_vlm_mlx.medmlx:load_model",
     "summary": "Generate text from a local PNG or JPEG with MedGemma 2 E4B or 26B-A4B (Gemma 4).",
     "setup_supported": False,

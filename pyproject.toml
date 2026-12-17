@@ -7,7 +7,7 @@ name = "med-vlm-mlx"
 dynamic = ["version"]
 description = "Run MedGemma locally on Apple Silicon with Python, CLI and HTTP interfaces"
 readme = "README.md"
-requires-python = ">=3.13,<3.14"
+requires-python = ">=3.13,<3.15"
 dependencies = [
     "medmlx-core>=0.3.8,<0.4",
     "mlx>=0.32.5,<0.33; platform_system == 'Darwin' and platform_machine == 'arm64'",
@@ -21,6 +21,7 @@ dependencies = [
     "requests>=2.33.0",
     "pydantic>=2.0,<3",
     "numpy>=2.0,<3",
+    "typing-extensions>=4.12,<5",
 ]
 license = "MIT AND Apache-2.0"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
@@ -37,6 +38,7 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Scientific/Engineering :: Image Processing",
     "Topic :: Scientific/Engineering :: Medical Science Apps.",
