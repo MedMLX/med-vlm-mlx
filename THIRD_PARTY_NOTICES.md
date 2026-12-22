@@ -37,9 +37,8 @@ HuggingFace Inc. team (Gemma3); and Copyright 2025 The Qwen Team and The Hugging
 Inc. team for the image type helper adapted from the previous vision processor.
 The full upstream license is included below.
 
-The source links below use v5.19.0, this project's pinned Transformers dependency,
-to make those notices inspectable. They do not assert that this was the exact
-historical adaptation revision.
+The link below uses Transformers v5.19.0 to make the notices inspectable.
+The original adaptation may have used a different revision.
 
 - https://github.com/huggingface/transformers/blob/v5.19.0/src/transformers/models/gemma3/processing_gemma3.py
 

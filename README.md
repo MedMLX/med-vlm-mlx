@@ -228,7 +228,7 @@ accept a local checkpoint folder as `weights_path` and support `medmlx` cohort
 runs.
 
 ```sh
-uv tool install --python 3.13 "medmlx[all,mcp]" --with "med-vlm-mlx>=0.6.0"
+uv tool install --python 3.13 "medmlx[mcp]" --with "med-vlm-mlx>=0.6.0"
 medmlx describe medgemma-2
 ```
 
