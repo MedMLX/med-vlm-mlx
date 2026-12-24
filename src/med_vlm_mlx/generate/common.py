@@ -281,6 +281,7 @@ class PromptCacheState:
         """Start without cached tokens or cache entries."""
         self.cache: list[CacheEntry] | None = None
         self.token_ids: list[int] | None = None
+        self.media_key: tuple[object, ...] | None = None
 
     def find_prefix_length(self, new_ids: list[int]) -> int:
         """Return the number of leading tokens that match the cached ids."""
@@ -292,7 +293,11 @@ class PromptCacheState:
                 return i
         return max_len
 
-    def update(self, token_ids: list[int], kv_cache: list[CacheEntry]):
-        """Store the full token sequence and corresponding KV cache."""
+    def update(
+        self, token_ids: list[int], kv_cache: list[CacheEntry],
+        *, media_key: tuple[object, ...] | None = None,
+    ) -> None:
+        """Publish the tokens and processed media that produced this KV cache."""
+        self.media_key = media_key
         self.token_ids = list(token_ids)
         self.cache = kv_cache

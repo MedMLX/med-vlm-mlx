@@ -16,7 +16,7 @@ Ask questions about medical images through Python, the command line or HTTP.
 
 <sub>MedGemma 1.5 4B output for Mikael Häggström's [chest radiograph](https://commons.wikimedia.org/wiki/File:Normal_posteroanterior_%28PA%29_chest_radiograph_%28X-ray%29.jpg), CC0 1.0.</sub>
 
-[Model guide](https://medmlx.org/models/med-vlm-mlx/) · [Weights](https://huggingface.co/mlx-community/medgemma-1.5-4b-it-4bit) · [Original model](https://huggingface.co/google/medgemma-1.5-4b-it)
+[Model guide](https://medmlx.org/models/med-vlm-mlx/) · [Get started with MedMLX](https://medmlx.org/get-started/) · [Weights](https://huggingface.co/mlx-community/medgemma-1.5-4b-it-4bit) · [Original model](https://huggingface.co/google/medgemma-1.5-4b-it)
 
 </div>
 
@@ -229,14 +229,8 @@ runs.
 
 ```sh
 uv tool install --python 3.13 "medmlx[mcp]" --with "med-vlm-mlx>=0.6.0"
-MEDMLX="$(uv tool dir --bin --color never)/medmlx"
-mkdir -p "$HOME/medmlx-work"
-claude mcp add --scope user medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-work"
+medmlx describe medgemma-2
 ```
-
-For Codex, use `codex mcp add medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-work"`. Other MCP clients take the same command and arguments. The same install provides the `medmlx` CLI, for example `medmlx describe medgemma-2`.
-
-> **For AI agents:** prefer the MedMLX MCP tools (`list_models`, `describe_model`, `model_readiness`, `run_model`, `get_job`) over writing Python against this package.
 
 ## License
 

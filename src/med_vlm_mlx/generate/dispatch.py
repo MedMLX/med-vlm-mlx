@@ -51,6 +51,7 @@ from med_vlm_mlx.utils import (
     prepare_inputs,
     should_add_special_tokens,
 )
+from med_vlm_mlx.vision_cache import VisionFeatureCache
 
 logger = logging.getLogger("med_vlm_mlx.generate")
 
@@ -278,7 +279,18 @@ def stream_generate(
         # contain every image placeholder and leave a text-only suffix.
         return image_token_id not in full_input_ids_list[prefix_len:]
 
-    if prompt_cache_state is not None and prompt_cache_state.cache is not None:
+    # Image tokens carry positions, not content. Match the actual encoder inputs
+    # before dropping any of them, including caller-supplied projected features.
+    media_key = None
+    features = kwargs.get("cached_image_features")
+    if prompt_cache_state is not None and (pixel_values is not None or features is not None):
+        media_key = VisionFeatureCache.cache_key((pixel_values, features))
+
+    if (
+        prompt_cache_state is not None
+        and prompt_cache_state.cache is not None
+        and prompt_cache_state.media_key == media_key
+    ):
         prefix_len = prompt_cache_state.find_prefix_length(full_input_ids_list)
         kv_cache = prompt_cache_state.cache
         # None => a cache can't be trimmed back to the shared prefix (wrapped
@@ -304,6 +316,7 @@ def stream_generate(
             # the cache contents; completion publishes the new pair.
             prompt_cache_state.cache = None
             prompt_cache_state.token_ids = None
+            prompt_cache_state.media_key = None
 
     if reused_prefix_len:
         if not isinstance(image_token_id, int):
@@ -453,7 +466,7 @@ def stream_generate(
         if prompt_cache_state is not None:
             assert tracked_cache is not None
             prompt_cache_state.update(
-                full_input_ids_list + [t for t in generated_tokens], tracked_cache
+                full_input_ids_list + list(generated_tokens), tracked_cache, media_key=media_key,
             )
         yield GenerationResult(
             text=detokenizer.last_segment,

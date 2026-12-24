@@ -25,7 +25,13 @@ from med_vlm_mlx import (
 from med_vlm_mlx.contracts import JSONObject, ProcessedInputs
 from med_vlm_mlx.generate import dispatch
 from med_vlm_mlx.generate.types import ProcessorLike, StopCriteria
-from med_vlm_mlx.medmlx import MEDGEMMA, MEDGEMMA_2, load_model, run
+from med_vlm_mlx.medmlx import (
+    MEDGEMMA,
+    MEDGEMMA_2,
+    estimate_peak_bytes,
+    load_model,
+    run,
+)
 from med_vlm_mlx.models.gemma3 import Model as Gemma3Model
 from med_vlm_mlx.models.gemma3 import ModelConfig as Gemma3Config
 from med_vlm_mlx.models.gemma3 import TextConfig as Gemma3TextConfig
@@ -305,6 +311,8 @@ def test_medmlx_plugin_validates_writes_artifacts_and_supports_cohort(
     assert MEDGEMMA_2.get("setup_supported") is False
     assert MEDGEMMA.get("cohort") == "med_vlm_mlx.medmlx:load_model"
     assert MEDGEMMA_2.get("cohort") == "med_vlm_mlx.medmlx:load_model"
+    assert MEDGEMMA.get("estimate_peak_bytes") == "med_vlm_mlx.medmlx:estimate_peak_bytes"
+    assert MEDGEMMA_2.get("estimate_peak_bytes") == "med_vlm_mlx.medmlx:estimate_peak_bytes"
 
     weights = tmp_path / "weights"
     weights.mkdir()
@@ -538,3 +546,34 @@ def test_medmlx_reuse_cache_reuses_same_image_and_isolates_different_images(
             max_new_tokens=2,
         )
         assert fourth["details"]["cached_tokens"] == 0
+
+
+@pytest.mark.parametrize(
+    ("config", "expected_bytes"),
+    [
+        ({"model_type": "gemma3", "text_config": {"hidden_size": 2560}}, 4_500_000_000),
+        ({"model_type": "gemma3", "text_config": {"hidden_size": 5376}}, 18_000_000_000),
+        ({"model_type": "gemma4", "text_config": {}}, 6_600_000_000),
+        ({"model_type": "gemma4", "text_config": {"num_experts": 128}}, 16_900_000_000),
+    ],
+)
+def test_estimate_peak_bytes_classifies_variants(
+    tmp_path: Path, config: dict[str, object], expected_bytes: int
+) -> None:
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    assert (
+        estimate_peak_bytes(arguments={"weights_path": tmp_path}, images=(), device={})
+        == expected_bytes
+    )
+    assert (
+        estimate_peak_bytes(arguments={"weights_path": str(tmp_path)}, images=(), device={})
+        == expected_bytes
+    )
+
+
+def test_estimate_peak_bytes_returns_none_for_missing_folder(tmp_path: Path) -> None:
+    missing = tmp_path / "missing_weights"
+    assert (
+        estimate_peak_bytes(arguments={"weights_path": missing}, images=(), device={}) is None
+    )
+    assert estimate_peak_bytes(arguments={}, images=(), device={}) is None

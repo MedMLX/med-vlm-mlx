@@ -441,14 +441,16 @@ def test_stream_generate_publishes_prompt_cache_before_final_result(
     model = require_generation_model(pair.model)
     state = PromptCacheState()
 
-    def run(prompt_ids: mx.array, prompt_mask: mx.array) -> Generator[GenerationResult]:
+    def run(
+        prompt_ids: mx.array, prompt_mask: mx.array, image: mx.array,
+    ) -> Generator[GenerationResult]:
         return stream_generate(
             model,
             Tokenizer(),
             "",
-            image=pixels,
+            image=image,
             input_ids=prompt_ids,
-            pixel_values=pixels,
+            pixel_values=image,
             mask=prompt_mask,
             prompt_cache_state=state,
             max_tokens=2,
@@ -456,18 +458,25 @@ def test_stream_generate_publishes_prompt_cache_before_final_result(
         )
 
     generated: list[int] = []
-    for part in run(ids, mask):
+    for part in run(ids, mask, pixels):
         if part.finish_reason is not None:
             generated = part.token_ids or []
             break
     assert generated and state.cache is not None
     assert state.token_ids == array_int_list(ids.flatten()) + generated
 
-    # Reuse the cached prefix with a longer text-only suffix, then close the
-    # generator before its final result: the taken cache must not stay published.
     longer = mx.concatenate([ids, mx.array([[5]])], axis=1)
     longer_mask = mx.ones(longer.shape, dtype=mx.bool_)
-    interrupted = run(longer, longer_mask)
+    # Image placeholders are identical even when their pixels change.
+    switched = list(run(longer, longer_mask, -pixels))[-1]
+    assert switched.cached_tokens == 0
+    state = PromptCacheState()
+    cold = list(run(longer, longer_mask, -pixels))[-1]
+    assert switched.token_ids == cold.token_ids
+
+    # A canceled follow-up on the same image must detach the borrowed cache.
+    extended = mx.concatenate([longer, mx.array([[6, 7, 8]])], axis=1)
+    interrupted = run(extended, mx.ones(extended.shape, dtype=mx.bool_), -pixels)
     assert next(interrupted).cached_tokens > 0
     interrupted.close()
     assert state.cache is None and state.token_ids is None
