@@ -22,19 +22,6 @@ def expert_scale_rows(scale: mx.array, shape: Sequence[int]) -> mx.array:
     return mx.broadcast_to(scale, shape)
 
 
-def expand_expert_scales(
-    weights: dict[str, mx.array], prefixes: Sequence[str]
-) -> None:
-    """Keep independent global factors when concatenating output rows."""
-    for prefix in prefixes:
-        for suffix in GLOBAL_SCALE_SUFFIXES:
-            key = f"{prefix}.{suffix}"
-            if key in weights:
-                weights[key] = expert_scale_rows(
-                    weights[key], weights[f"{prefix}.weight"].shape[:-1]
-                )
-
-
 def stack_expert_projection(
     weights: dict[str, mx.array],
     source: str,

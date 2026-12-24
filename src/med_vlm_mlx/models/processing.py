@@ -8,7 +8,6 @@ from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 from med_vlm_mlx.contracts import (
     InputTensor,
-    JSONValue,
     ProcessedInputs,
     ProcessorValue,
     require_processed_inputs,
@@ -48,30 +47,3 @@ def load_tokenizer(
 
 
 type DecodeIds = int | list[int] | list[list[int]] | InputTensor
-
-
-class DecodeTokens(Protocol):
-    """Single-sequence decode signature."""
-
-    def __call__(
-        self,
-        token_ids: DecodeIds,
-        skip_special_tokens: bool = False,
-        **kwargs: JSONValue,
-    ) -> str | list[str]:
-        """Decode token IDs into one string, or one string per batch row."""
-        ...
-
-
-class BatchDecodeTokens(Protocol):
-    """Batched decode signature."""
-
-    def __call__(
-        self,
-        sequences: list[int] | list[list[int]] | InputTensor,
-        skip_special_tokens: bool = False,
-        clean_up_tokenization_spaces: bool | None = None,
-        **kwargs: JSONValue,
-    ) -> list[str]:
-        """Decode a batch of token sequences into one string per row."""
-        ...
