@@ -65,7 +65,7 @@ med-vlm-mlx generate \
 
 | Model | MLX weights | Revision |
 | :--- | :--- | :--- |
-| MedGemma 2 E4B | [`Xylolabs/medgemma-2-E4B-it-MLX-4bit`](https://huggingface.co/Xylolabs/medgemma-2-E4B-it-MLX-4bit) | `6634632d06be309b9eeb26f85eb953cd475e97fc` |
+| MedGemma 2 E4B | [`Xylolabs/medgemma-2-E4B-it-MLX-4bit`](https://huggingface.co/Xylolabs/medgemma-2-E4B-it-MLX-4bit) | `f1e045158a4c210f2017209c7ebf645bd2159868` |
 | MedGemma 2 26B-A4B | [`Xylolabs/medgemma-2-26B-A4B-it-MLX-4bit`](https://huggingface.co/Xylolabs/medgemma-2-26B-A4B-it-MLX-4bit) | `f2d75e42a340c20e18e514df6bf127be19fd5a46` |
 | MedGemma 1.5 4B | [`mlx-community/medgemma-1.5-4b-it-4bit`](https://huggingface.co/mlx-community/medgemma-1.5-4b-it-4bit) | `762746b7a72b0b68dd8fa3f9aea5dc3980674d23` |
 | MedGemma 4B (v1) | [`mlx-community/medgemma-4b-it-4bit`](https://huggingface.co/mlx-community/medgemma-4b-it-4bit) | `db10be5ae6bd569e2063c3c74b9b9dfbcbedcad3` |
@@ -131,7 +131,7 @@ Download a checkpoint into the `medgemma2` folder used in the examples. For
 
 ```bash
 uvx --from huggingface_hub hf download Xylolabs/medgemma-2-E4B-it-MLX-4bit \
-  --revision 6634632d06be309b9eeb26f85eb953cd475e97fc --local-dir medgemma2
+  --revision f1e045158a4c210f2017209c7ebf645bd2159868 --local-dir medgemma2
 ```
 
 Load the checkpoint once with `Session` (or `load` + `chat`). The application
