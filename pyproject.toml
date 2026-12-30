@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.13,<3.15"
 dependencies = [
     "medmlx-core>=0.3.10,<0.4",
-    "mlx>=0.32.5,<0.33; platform_system == 'Darwin' and platform_machine == 'arm64'",
+    "mlx>=0.32.5,<0.34; platform_system == 'Darwin' and platform_machine == 'arm64'",
     "transformers>=5.25.1,<6",
     "llguidance>=1.7,<2",
     "jsonschema>=4.26,<5",
