@@ -150,7 +150,22 @@ class Session:
         prefill_step_size: int | None = None,
         reuse_cache: bool = False,
     ) -> GenerationResult:
-        """Run one formatted prompt against the resident model."""
+        """Answer one prompt, with or without images.
+
+        Args:
+            prompt: User prompt; the chat template is applied for you.
+            image: One image or several, each a path, URL or PIL image.
+            system: Optional system prompt.
+            max_tokens: Longest reply in tokens.
+            temperature: Sampling temperature; 0 picks the most likely token.
+            top_p: Keep the smallest token set whose probability reaches this value; 1 keeps all.
+            top_k: Sample from this many top tokens; 0 turns the limit off.
+            prefill_step_size: Prompt tokens to process per step; smaller uses less memory.
+            reuse_cache: Keep the prompt's KV cache for the next call that shares its start.
+
+        Returns:
+            The result, with the reply in ``text``.
+        """
         model = self.model
         processor = self.processor
         images = normalize_images(image)
@@ -193,7 +208,24 @@ class Session:
         prefill_step_size: int | None = None,
         reuse_cache: bool = True,
     ) -> ChatResult:
-        """Run one chat or tool-calling turn, reusing prefix KV and image caches."""
+        """Run one chat or tool-calling turn, reusing prefix KV and image caches.
+
+        Args:
+            messages: The conversation so far as ``{"role", "content"}`` objects.
+            tools: Function schemas the model may call (MedGemma 2 only).
+            tool_choice: ``"auto"``, ``"required"`` (exactly one call) or ``"none"``.
+            image: One image or several, attached to the last user message.
+            max_tokens: Longest reply in tokens.
+            temperature: Sampling temperature; 0 picks the most likely token.
+            top_p: Keep the smallest token set whose probability reaches this value; 1 keeps all.
+            top_k: Sample from this many top tokens; 0 turns the limit off.
+            prefill_step_size: Prompt tokens to process per step; smaller uses less memory.
+            reuse_cache: Reuse the KV cache of the previous turn.
+
+        Returns:
+            The turn, with the assistant message in ``message``, its text in ``text`` and
+            any calls in ``tool_calls``.
+        """
         message, result = chat_turn(
             self.model,
             self.processor,

@@ -113,8 +113,9 @@ with Session("medgemma", local_files_only=True) as session:
   feature cache across `session.chat(...)` turns (returning `ChatResult` with
   `.message`, `.text`, `.tool_calls`, and token/memory metrics), and releases MLX
   memory on exit.
-- Lower-level functions (`load`, `apply_chat_template`, `generate`,
-  `stream_generate`, `chat`) remain available directly from `med_vlm_mlx`.
+- The [Python API reference](https://github.com/MedMLX/med-vlm-mlx/blob/main/docs/api.md) lists every
+  argument of `Session` and of `load`, `apply_chat_template`, `generate`,
+  `stream_generate` and `chat`, which import directly from `med_vlm_mlx`.
 - `load` takes a local folder, or a Hub ID with `revision`. With `local_files_only=True`
   (and an optional `cache_dir`) it uses only the Hugging Face cache and raises instead of
   downloading.
