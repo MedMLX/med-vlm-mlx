@@ -36,6 +36,9 @@ Weights and memory use decimal GB. All five checkpoints use MLX quantization.
 
 ## Install
 
+Use Python 3.13 or 3.14 on an Apple Silicon Mac with Metal. In a fresh project folder,
+create a virtual environment with [uv](https://docs.astral.sh/uv/getting-started/installation/).
+
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
@@ -233,16 +236,27 @@ To unload a model, send `POST /unload` with `Content-Type: application/json`.
 
 ## Use with MedMLX
 
-Install `med-vlm-mlx` alongside `medmlx` to register `medgemma` (versions 1 and
+The `vlm` extra registers `medgemma` (versions 1 and
 1.5) and `medgemma-2` (E4B and 26B-A4B) natively through Python, CLI, and the
 [MedMLX MCP server](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md). Both
 require a local checkpoint folder as `weights_path` and support `medmlx` cohort
 runs. Check `model_type` in the folder's `config.json`. Use `medgemma` for
 `gemma3` and `medgemma-2` for `gemma4`.
 
+For the CLI and MCP server, install the `vlm` group in an isolated tool
+environment. Skip the install if you already have `medmlx[all,mcp]`.
+
 ```sh
-uv tool install --python 3.13 "medmlx[all,mcp]" --with "med-vlm-mlx>=0.6.2"
+uv tool install --python 3.13 "medmlx[vlm,mcp]>=0.17.0"
+medmlx doctor medgemma-2
 medmlx describe medgemma-2
+```
+
+Use the local Gemma 4 checkpoint from the tool call example. Read the generated text in `outputs/cli-report/report.json`.
+
+```sh
+medmlx run medgemma-2 image_path=image.png weights_path=medgemma2 \
+  'prompt=Describe the image.' output_dir=outputs/cli-report
 ```
 
 ## License

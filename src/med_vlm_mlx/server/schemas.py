@@ -226,9 +226,9 @@ class ChatMessage(FlexibleBaseModel):
     )
     content: (
         str
-        | None
         | ResponseInputMessageContentListParam
         | ResponseOutputMessageContentList
+        | None
     ) = Field(default=None, description="Content of the message.")
     reasoning_content: str | None = Field(
         default=None,

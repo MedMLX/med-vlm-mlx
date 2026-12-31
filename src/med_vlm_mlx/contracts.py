@@ -68,9 +68,9 @@ if TYPE_CHECKING:
     from med_vlm_mlx.utils import ThinkingBudgetCriteria
     from med_vlm_mlx.vision_cache import VisionFeatureCache
 
-type JSONValue = str | int | float | bool | None | list[JSONValue] | dict[
-    str, JSONValue
-]
+type JSONValue = (
+    str | int | float | bool | list[JSONValue] | dict[str, JSONValue] | None
+)
 type JSONObject = dict[str, JSONValue]
 type NumpyScalar = (
     np.bool_
@@ -139,10 +139,10 @@ type StateTree = (
     | int
     | float
     | bool
-    | None
     | list[StateTree]
     | tuple[StateTree, ...]
     | dict[Hashable, StateTree]
+    | None
 )
 # Cache implementations own their mutable containers. Traversal accepts a
 # covariant view; detached snapshots reconstruct the concrete StateTree above.
@@ -153,9 +153,9 @@ type StateView = (
     | int
     | float
     | bool
-    | None
     | Sequence[StateView]
     | Mapping[Hashable, StateView]
+    | None
 )
 type KVPair = tuple[mx.array, mx.array]
 

@@ -5,6 +5,8 @@ body:
   - type: markdown
     attributes:
       value: |
+        This report is public. Use synthetic or public examples. Remove patient identifiers,
+        scan paths and access tokens from commands, logs and screenshots before posting.
         Use the repository for the affected package and check its existing issues first.
         For installation or usage questions, ask in [Q&A](https://github.com/MedMLX/.github/discussions/categories/q-a).
   - type: input
