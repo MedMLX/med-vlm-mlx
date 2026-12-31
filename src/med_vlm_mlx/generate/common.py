@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from threading import local
@@ -15,8 +14,6 @@ from mlx.utils import tree_reduce
 
 from med_vlm_mlx.contracts import CacheComponent, CacheEntry, ModelArgument
 from med_vlm_mlx.models.protocols import GenerationModelLike, LanguageModelLike
-
-logger = logging.getLogger("med_vlm_mlx.generate")
 
 DEFAULT_MAX_TOKENS = 2048
 DEFAULT_TEMPERATURE = 0.0
@@ -99,30 +96,6 @@ def _policy_enabled(policy: object) -> bool:
     return bool(getattr(policy, "enabled", policy))
 
 
-def default_prefill_step_size_for_offload(
-    model: object,
-    prefill_step_size: int | None,
-    default: int,
-) -> int | None:
-    """A one-shot lazy prefill pins every touched expert in a single graph
-    until the final eval, defeating ``ExpertStore``'s LRU budget regardless
-    of ``prefill_step_size``'s own chunked-prefill benefits elsewhere -- so
-    an explicit ``None`` (chunking off) against an expert-offload model is a
-    footgun, not a valid choice."""
-    if (
-        prefill_step_size is None
-        and getattr(model, "moe_offload_store", None) is not None
-    ):
-        logger.warning(
-            "prefill_step_size=None with an expert-offload model: falling "
-            "back to prefill_step_size=%d instead of pinning every touched "
-            "expert resident until the final eval.",
-            default,
-        )
-        return default
-    return prefill_step_size
-
-
 def chunked_prefill_enabled(
     model: object,
     *,
@@ -137,8 +110,6 @@ def chunked_prefill_enabled(
     its language model) decides. Gemma3 permits image-aligned compact prompts
     and keeps explicit dense bidirectional masks whole. A boundary inside an
     image block would leave its earlier queries without the later block keys.
-    Otherwise a truthy ``no_chunked_prefill`` attribute disables chunking, and
-    the default is to chunk.
     """
     prefill_kwargs = prefill_kwargs or {}
     candidates = [model]
@@ -158,7 +129,7 @@ def chunked_prefill_enabled(
                 )
             )
 
-    return not any(getattr(candidate, "no_chunked_prefill", False) for candidate in candidates)
+    return True
 
 
 @contextlib.contextmanager

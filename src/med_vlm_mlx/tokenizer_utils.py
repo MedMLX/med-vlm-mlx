@@ -7,10 +7,9 @@ import json
 from collections.abc import Callable, Container, Mapping
 from copy import copy
 from functools import partial
-from itertools import pairwise
 from json import JSONDecodeError
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Protocol, Self, cast, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, Self, cast, runtime_checkable
 
 from transformers import PreTrainedTokenizerBase
 
@@ -301,114 +300,6 @@ class SPMStreamingDetokenizer(StreamingDetokenizer):
         self._unflushed = ""
 
 
-class BPEStreamingDetokenizer(StreamingDetokenizer):
-    """A streaming detokenizer for OpenAI style BPE models.
-
-    It adds tokens to the text if the next token starts with a space similar to
-    the SPM detokenizer.
-    """
-
-    byte_decoder: ClassVar[dict[str, int]] = {}
-
-    def __init__(
-        self,
-        tokenizer: PreTrainedTokenizerBase | TextTokenizer,
-        trim_space: bool = False,
-    ) -> None:
-        """Build the BPE token map and GPT-2 byte decoder."""
-        tokenizer = require_text_tokenizer(tokenizer)
-        self.trim_space = trim_space
-
-        # Extract the tokens in a list from id to text
-        self.tokenmap = _token_map(tokenizer)
-        for value, tokenid in tokenizer.vocab.items():
-            self.tokenmap[tokenid] = value
-
-        self.reset()
-
-        # Make the BPE byte decoder from
-        # https://github.com/openai/gpt-2/blob/master/src/encoder.py
-        self.make_byte_decoder()
-
-    @property
-    def text(self) -> str:
-        """Return text committed from complete word pieces."""
-        return self._text
-
-    @property
-    def tokens(self) -> list[int]:
-        """Return token IDs added since the last reset."""
-        return self._tokens
-
-    def reset(self) -> None:
-        """Clear unfinished text and token history."""
-        self.offset = 0
-        self._unflushed = ""
-        self._text = ""
-        self._tokens: list[int] = []
-
-    def add_token(
-        self, token: int, skip_special_token_ids: Container[int] = ()
-    ) -> None:
-        """Commit pending bytes when a token starts with a space byte."""
-        if token in skip_special_token_ids:
-            return
-        v = self.tokenmap[token]
-        # if the token starts with space
-        if self.byte_decoder[v[0]] == 32:
-            current_text = bytearray(
-                self.byte_decoder[c] for c in self._unflushed
-            ).decode("utf-8", errors="replace")
-            if self._text or not self.trim_space:
-                self._text += current_text
-            else:
-                self._text += _remove_space(current_text)
-            self._unflushed = v
-        else:
-            self._unflushed += v
-
-    def finalize(self) -> None:
-        """Decode the remaining byte tokens into the final text."""
-        try:
-            current_text = bytearray(
-                self.byte_decoder[c] for c in self._unflushed
-            ).decode("utf-8", errors="ignore")
-            if self._text or not self.trim_space:
-                self._text += current_text
-            else:
-                self._text += _remove_space(current_text)
-        except (UnicodeDecodeError, KeyError):
-            print(f"Warning: could not decode bytes: {self._unflushed}")
-        self._unflushed = ""
-
-    @classmethod
-    def make_byte_decoder(cls) -> None:
-        """See https://github.com/openai/gpt-2/blob/master/src/encoder.py for the rationale."""
-        if cls.byte_decoder:
-            return
-
-        char_to_bytes: dict[str, int] = {}
-        limits = [
-            0,
-            ord("!"),
-            ord("~") + 1,
-            ord("¡"),
-            ord("¬") + 1,
-            ord("®"),
-            ord("ÿ") + 1,
-        ]
-        n = 0
-        for i, (start, stop) in enumerate(pairwise(limits)):
-            if i % 2 == 0:
-                for b in range(start, stop):
-                    char_to_bytes[chr(2**8 + n)] = b
-                    n += 1
-            else:
-                for b in range(start, stop):
-                    char_to_bytes[chr(b)] = b
-        cls.byte_decoder = char_to_bytes
-
-
 class ServerTokenStreamer:
     """Emit server text deltas per token while buffering incomplete UTF-8."""
 
@@ -422,7 +313,6 @@ class ServerTokenStreamer:
         self._mode = "delegate"
         self._is_byte_token: list[bool] = []
         self._byte_value: list[int] = []
-        self.byte_decoder: dict[str, int] = {}
         self._trim_space = False
 
         if isinstance(detokenizer, SPMStreamingDetokenizer):
@@ -431,12 +321,6 @@ class ServerTokenStreamer:
             self._trim_space = detokenizer.trim_space
             self._is_byte_token = detokenizer.is_byte_token
             self._byte_value = detokenizer.byte_value
-            self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
-        elif isinstance(detokenizer, BPEStreamingDetokenizer):
-            self._mode = "bpe"
-            self._tokenmap = detokenizer.tokenmap
-            self._trim_space = detokenizer.trim_space
-            self.byte_decoder = detokenizer.byte_decoder
             self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
 
     def _emit_text(self, text: str) -> str:
@@ -461,24 +345,9 @@ class ServerTokenStreamer:
 
         return value.replace("\u2581", " ")
 
-    def _bpe_text_for_token(self, token: int) -> str:
-        assert self._decoder is not None and self._tokenmap is not None
-        try:
-            value = self._tokenmap[token]
-        except (IndexError, TypeError):
-            return self._fallback_decode(token)
-
-        try:
-            token_bytes = bytes(self.byte_decoder[c] for c in value)
-        except KeyError:
-            return self._fallback_decode(token)
-        return self._decoder.decode(token_bytes, final=False)
-
     def _decode_token(self, token: int) -> str:
         if self._mode == "spm":
             return self._emit_text(self._spm_text_for_token(token))
-        if self._mode == "bpe":
-            return self._emit_text(self._bpe_text_for_token(token))
         return self._fallback_advance(token, finish_reason=None)
 
     def _fallback_advance(self, token: int, finish_reason: str | None) -> str:
@@ -550,19 +419,6 @@ def _match(a: JSONValue, b: JSONValue) -> bool:
     return a == b
 
 
-def _is_spm_decoder(decoder: JSONValue) -> bool:
-    _target_description: JSONObject = {
-        "type": "Sequence",
-        "decoders": [
-            {"type": "Replace", "pattern": {"String": "▁"}, "content": " "},
-            {"type": "ByteFallback"},
-            {"type": "Fuse"},
-            {"type": "Strip", "content": " ", "start": 1, "stop": 0},
-        ],
-    }
-    return _match(_target_description, decoder)
-
-
 def _is_spm_decoder_no_space(decoder: JSONValue) -> bool:
     _target_description: JSONObject = {
         "type": "Sequence",
@@ -573,10 +429,6 @@ def _is_spm_decoder_no_space(decoder: JSONValue) -> bool:
         ],
     }
     return _match(_target_description, decoder)
-
-
-def _is_bpe_decoder(decoder: JSONValue) -> bool:
-    return isinstance(decoder, dict) and decoder.get("type", None) == "ByteLevel"
 
 
 def load_detokenizer_factory(
@@ -599,12 +451,7 @@ def load_detokenizer_factory(
 
         if not is_json_object(tokenizer_content):
             raise ValueError("tokenizer.json must contain a JSON object")
-        if "decoder" in tokenizer_content:
-            if _is_spm_decoder(tokenizer_content["decoder"]):
-                detokenizer_class = SPMStreamingDetokenizer
-            elif _is_spm_decoder_no_space(tokenizer_content["decoder"]):
-                detokenizer_class = partial(SPMStreamingDetokenizer, trim_space=False)
-            elif _is_bpe_decoder(tokenizer_content["decoder"]):
-                detokenizer_class = BPEStreamingDetokenizer
+        if _is_spm_decoder_no_space(tokenizer_content.get("decoder")):
+            detokenizer_class = partial(SPMStreamingDetokenizer, trim_space=False)
 
     return detokenizer_class

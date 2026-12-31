@@ -7,6 +7,7 @@ import logging
 import time
 import uuid
 from collections.abc import Callable, Sequence
+from threading import Event
 
 import mlx.core as mx
 from fastapi import APIRouter, HTTPException, Request
@@ -34,7 +35,6 @@ from med_vlm_mlx.server.request_normalization import (
 from med_vlm_mlx.server.runtime import metrics_store, runtime
 from med_vlm_mlx.server.schemas import (
     ChatChoice,
-    ChatLogprobContent,
     ChatLogprobs,
     ChatMessage,
     ChatRequest,
@@ -47,7 +47,6 @@ from med_vlm_mlx.server.schemas import (
 )
 from med_vlm_mlx.server.services import (
     CachedModelLoader,
-    LoadedModel,
     LogprobFormatter,
     ProtocolServices,
     TokenDecoder,
@@ -59,37 +58,14 @@ from med_vlm_mlx.server.thinking import (
     split_thinking,
 )
 from med_vlm_mlx.tool_calls import ToolTurn
+from med_vlm_mlx.utils import load_image
 
 logger = logging.getLogger("med_vlm_mlx.server")
 
 
-def _unregistered_loader(model_path: str, *, model_kind: str = "auto") -> LoadedModel:
-    del model_path, model_kind
-    raise RuntimeError("OpenAI routes were invoked before registering server services")
-
-
-def _unregistered_tag_counter(
-    _text: str, _start: str | None, _end: str | None
-) -> int:
-    raise RuntimeError("OpenAI routes were invoked before registering server services")
-
-
-def _unregistered_logprobs(
-    tokenizer: TokenDecoder,
-    token_id: int,
-    logprob: float,
-    top_logprobs: list[tuple[int, float]] | None = None,
-    top_k: int = 0,
-) -> ChatLogprobContent:
-    del tokenizer, token_id, logprob, top_logprobs, top_k
-    raise RuntimeError("OpenAI routes were invoked before registering server services")
-
-
-get_cached_model: CachedModelLoader = _unregistered_loader
-_count_thinking_tag_tokens: Callable[[str, str | None, str | None], int] = (
-    _unregistered_tag_counter
-)
-_make_logprob_content: LogprobFormatter = _unregistered_logprobs
+get_cached_model: CachedModelLoader
+_count_thinking_tag_tokens: Callable[[str, str | None, str | None], int]
+_make_logprob_content: LogprobFormatter
 _MISSING_INPUT_DETAIL = (
     "Request must include at least one non-empty message content or media input."
 )
@@ -242,14 +218,20 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
         images: list[ImageSource] = []
         processed_messages: list[JSONObject] = []
         for message in request.messages:
-            if isinstance(message.content, list) and message.role == "user":
+            if isinstance(message.content, list):
                 for raw_item in message.content:
                     item = _JSON_OBJECT_ADAPTER.validate_python(
                         raw_item, strict=True
                     )
                     item_type = item.get("type")
                     if item_type in ("input_image", "image_url"):
-                        images.append(_extract_image_url(item))
+                        if message.role != "user":
+                            raise HTTPException(400, "Only user messages can contain images")
+                        try:
+                            image = await asyncio.to_thread(load_image, _extract_image_url(item))
+                        except ValueError as error:
+                            raise HTTPException(400, str(error)) from error
+                        images.append(image)
             processed_messages.append(
                 chat_message_to_prompt(message.model_dump(exclude_none=True))
             )
@@ -315,6 +297,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                 stream=True,
             )
             async def stream_generator():
+                cancelled = Event()
                 token_iter = None
                 metrics_finalized = False
                 metrics = GenerationMetrics()
@@ -329,6 +312,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                         formatted_prompt,
                         list[ImageSource](images) if images else None,
                         args=gen_args,
+                        cancelled=cancelled,
                     )
 
                     output_tokens = 0
@@ -519,7 +503,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                     yield f"data: {error_data}\n\n"
 
                 finally:
-                    # Closing an unfinished iterator cancels its generation.
+                    cancelled.set()
                     if token_iter is not None:
                         token_iter.close()
                     if not metrics_finalized:
@@ -548,18 +532,8 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                 model=request.model,
                 stream=False,
             )
+            cancelled = Event()
             try:
-                full_text = ""
-                prompt_tokens = 0
-                output_tokens = 0
-                metrics = GenerationMetrics()
-                finish_reason = None
-
-                collected_logprobs: list[
-                    tuple[int, float, list[tuple[int, float]] | None]
-                ] = []
-
-
                 def _blocking_generate():
                     metrics = GenerationMetrics()
                     logprobs: list[
@@ -572,6 +546,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                         prompt=formatted_prompt,
                         images=list[ImageSource](images) if images else None,
                         args=gen_args,
+                        cancelled=cancelled,
                     )
                     try:
                         pt = ctx.prompt_tokens
@@ -594,6 +569,13 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                         token_iter.close()
                     return pt, text, gt, fr, metrics, logprobs
 
+                generation = asyncio.create_task(asyncio.to_thread(_blocking_generate))
+                while not generation.done():
+                    done, _ = await asyncio.wait({generation}, timeout=0.1)
+                    if not done and await http_request.is_disconnected():
+                        cancelled.set()
+                        generation.cancel()
+                        raise HTTPException(499, "Client disconnected")
                 (
                     prompt_tokens,
                     full_text,
@@ -601,7 +583,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                     finish_reason,
                     metrics,
                     collected_logprobs,
-                ) = await asyncio.to_thread(_blocking_generate)
+                ) = await generation
 
                 mx.clear_cache()
                 gc.collect()
@@ -719,6 +701,15 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
 
                 return result
 
+            except (asyncio.CancelledError, HTTPException):
+                cancelled.set()
+                metrics_store().record_failure(
+                    endpoint="/chat/completions",
+                    model=request.model,
+                    stream=False,
+                    error="client_disconnected",
+                )
+                raise
             except Exception as e:
                 metrics_store().record_failure(
                     endpoint="/chat/completions",

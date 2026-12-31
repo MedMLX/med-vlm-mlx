@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -112,7 +113,10 @@ class _FakeTokenizer:
 class _FakeProcessor:
     def __init__(self, eos_ids: list[int] | None = None) -> None:
         self._tokenizer = _FakeTokenizer(eos_ids)
-        self.chat_template: str | None = None
+        self.chat_template = "test"
+
+    def apply_chat_template(self, messages: list[JSONObject], **kwargs: object) -> str:
+        return " ".join(str(message["content"]) for message in messages)
 
     @property
     def tokenizer(self) -> _FakeTokenizer:
@@ -334,7 +338,7 @@ def test_medmlx_plugin_validates_writes_artifacts_and_supports_cohort(
                 prompt_tokens=12,
                 generation_tokens=5,
                 peak_memory=4.2,
-                finish_reason="stop",
+                finish_reason="length" if self.calls == 2 else "stop",
             )
 
         def close(self) -> None:
@@ -365,6 +369,18 @@ def test_medmlx_plugin_validates_writes_artifacts_and_supports_cohort(
     assert artifacts["report"]["kind"] == "report"
     assert json.loads(Path(paths["report"]).read_text())["text"] == "Report 1: Case 1"
     assert json.loads(Path(second["outputs"]["report"]).read_text())["text"] == "Report 2: Case 2"
+    assert second["details"]["finish_reason"] == "length"
+    assert json.loads(Path(second["outputs"]["report"]).read_text())["finish_reason"] == "length"
+
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    run(
+        model="medgemma-2",
+        weights_path=weights,
+        image_path=image,
+        prompt="Case 3",
+        output_dir=tmp_path / "case3",
+    )
+    assert "HF_HUB_OFFLINE" not in os.environ
 
     # MedMLX model discovery must not eagerly import MLX or heavy runtime deps.
     subprocess.run(
@@ -442,7 +458,8 @@ def test_medmlx_reuse_cache_reuses_same_image_and_isolates_different_images(
         **_kwargs: object,
     ) -> ProcessedInputs:
         assert isinstance(prompts, str)
-        text = prompts.removesuffix("<start_of_image>")
+        assert prompts.startswith("<start_of_image>")
+        text = prompts.removeprefix("<start_of_image>")
         tokens = [2, 63, 63, 63, 63, *processor.tokenizer.encode(text)]
         ids = mx.array([tokens], dtype=mx.int32)
         pixels: mx.array | None = None

@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.13,<3.15"
 dependencies = [
     "medmlx-core>=0.3.14,<0.4",
+    "huggingface-hub>=1.33",
     "mlx>=0.32.5,<0.34; platform_system == 'Darwin' and platform_machine == 'arm64'",
     "transformers>=5.25.1,<6",
     "llguidance>=1.7,<2",
@@ -88,18 +89,17 @@ server = [
     "starlette>=1.3.1,<2",
     "uvicorn>=0.34,<1",
 ]
-medical = ["fsspec==2026.9.0", "torch==2.14.1"]
 
 [dependency-groups]
+medical = ["fsspec==2026.9.0", "torch==2.14.1"]
 dev = ["med-vlm-mlx[server]", "pytest==9.1.1", "hypothesis==6.168.5", "pyright==1.1.414", "black==26.10.1", "isort==9.0.2", "ruff==0.15.21", "httpx2==2.16.0"]
 
 [tool.uv]
 environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 required-environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 constraint-dependencies = ["filelock>=4.2.1",
-    "aiohttp>=3.14.4", "anyio>=4.14.2", "certifi>=2026.10.19",
-    "fsspec>=2026.6.0", "idna>=3.15", "multidict>=6.9.1",
-    "orjson>=3.11.6", "pyarrow>=23.0.1", "pygments>=2.20.0",
+    "anyio>=4.14.2", "certifi>=2026.10.19",
+    "fsspec>=2026.6.0", "idna>=3.15", "pygments>=2.20.0",
     "setuptools>=84.1.0", "urllib3>=2.8.0",
 ]
 

@@ -25,7 +25,7 @@ from med_vlm_mlx.models.gemma3.attention import (
     image_attention_mask,
 )
 from med_vlm_mlx.models.gemma3.vision import SigLipVisionModel
-from med_vlm_mlx.sample_utils import apply_top_p
+from med_vlm_mlx.sample_utils import apply_top_p, make_sampler
 from med_vlm_mlx.server.request_normalization import build_gen_args
 from med_vlm_mlx.server.schemas import ChatRequest
 from med_vlm_mlx.utils import load_image
@@ -133,15 +133,24 @@ def test_prop_siglip_post_norm_uses_configured_eps(eps: float, seed: int) -> Non
     assert vision.post_layernorm.eps == pytest.approx(eps)
     mx.random.seed(seed)
     x = mx.random.normal((1, 4, 4, 3))
-    out, _, _ = vision(x)
+    out = vision(x)
     emb = vision.embeddings(x)
-    enc, _ = vision.encoder(emb)
+    enc = vision.encoder(emb)
     ref_weight = vision.post_layernorm.weight
     ref_bias = vision.post_layernorm.bias
     assert ref_weight is not None and ref_bias is not None
     expected = mx.fast.layer_norm(enc, ref_weight, ref_bias, eps)
     evaluate(out, expected)
     np.testing.assert_allclose(_host(out), _host(expected), atol=1e-6, rtol=1e-6)
+
+
+def test_unseeded_nucleus_uses_temperature_adjusted_probabilities() -> None:
+    # Squaring and renormalizing these probabilities puts the first token
+    # above the cutoff. Filtering first would keep the second token too.
+    logprobs = mx.log(mx.array([[0.6, 0.4]]))
+    sample = make_sampler(temp=0.5, top_p=0.65)
+    tokens = sample(mx.broadcast_to(logprobs, (128, 2)))
+    assert mx.all(tokens == 0).item()
 
 
 @pytest.mark.parametrize("mode", ["I;16", "I", "F"])
@@ -163,6 +172,23 @@ def test_load_image_rejects_16_bit_color(tmp_path: Path) -> None:
         "0000000f49444154789c63103209ab98b507000627026b0eded57a0000000049454e44ae426082"
     ))
     with pytest.raises(ValueError, match="8-bit"):
+        load_image(path)
+
+
+def test_load_image_reports_corrupt_or_oversized_pixels_as_input_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from medmlx_core.errors import InvalidInputError
+    from PIL import Image
+
+    path = tmp_path / "image.png"
+    Image.new("RGB", (64, 64)).save(path, compress_level=0)
+    with monkeypatch.context() as patch:
+        patch.setattr(Image, "MAX_IMAGE_PIXELS", 10)
+        with pytest.raises(InvalidInputError, match="DecompressionBombError"):
+            load_image(path)
+    path.write_bytes(path.read_bytes()[:512])
+    with pytest.raises(InvalidInputError, match="OSError"):
         load_image(path)
 
 

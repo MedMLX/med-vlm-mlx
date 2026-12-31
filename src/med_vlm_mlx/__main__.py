@@ -14,7 +14,8 @@ def main() -> None:
         return
     command = sys.argv.pop(1)
     if command not in commands:
-        raise ValueError(f"Unsupported command {command!r}; choose from {commands}")
+        print(f"Unknown command {command!r}. Choose from {', '.join(commands)}.", file=sys.stderr)
+        raise SystemExit(2)
     try:
         module = importlib.import_module(f"med_vlm_mlx.{command}")
     except MissingDependencyError as error:

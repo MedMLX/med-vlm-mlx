@@ -13,15 +13,11 @@ required-markers = [
 
 [manifest]
 constraints = [
-    { name = "aiohttp", specifier = ">=3.14.4" },
     { name = "anyio", specifier = ">=4.14.2" },
     { name = "certifi", specifier = ">=2026.10.19" },
     { name = "filelock", specifier = ">=4.2.1" },
     { name = "fsspec", specifier = ">=2026.6.0" },
     { name = "idna", specifier = ">=3.15" },
-    { name = "multidict", specifier = ">=6.9.1" },
-    { name = "orjson", specifier = ">=3.11.6" },
-    { name = "pyarrow", specifier = ">=23.0.1" },
     { name = "pygments", specifier = ">=2.20.0" },
     { name = "setuptools", specifier = ">=84.1.0" },
     { name = "urllib3", specifier = ">=2.8.0" },
@@ -383,6 +379,7 @@ wheels = [
 name = "med-vlm-mlx"
 source = { editable = "." }
 dependencies = [
+    { name = "huggingface-hub" },
     { name = "jinja2" },
     { name = "jsonschema" },
     { name = "llguidance" },
@@ -399,10 +396,6 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
-medical = [
-    { name = "fsspec" },
-    { name = "torch" },
-]
 server = [
     { name = "fastapi" },
     { name = "starlette" },
@@ -420,11 +413,15 @@ dev = [
     { name = "pytest" },
     { name = "ruff" },
 ]
+medical = [
+    { name = "fsspec" },
+    { name = "torch" },
+]
 
 [package.metadata]
 requires-dist = [
     { name = "fastapi", marker = "extra == 'server'", specifier = ">=0.143.0,<1" },
-    { name = "fsspec", marker = "extra == 'medical'", specifier = "==2026.9.0" },
+    { name = "huggingface-hub", specifier = ">=1.33" },
     { name = "jinja2", specifier = ">=3.1.6" },
     { name = "jsonschema", specifier = ">=4.26,<5" },
     { name = "llguidance", specifier = ">=1.7,<2" },
@@ -436,13 +433,12 @@ requires-dist = [
     { name = "requests", specifier = ">=2.33.0" },
     { name = "sentencepiece", specifier = ">=0.2.1" },
     { name = "starlette", marker = "extra == 'server'", specifier = ">=1.3.1,<2" },
-    { name = "torch", marker = "extra == 'medical'", specifier = "==2.14.1" },
     { name = "tqdm", specifier = ">=4.66.3" },
     { name = "transformers", specifier = ">=5.25.1,<6" },
     { name = "typing-extensions", specifier = ">=4.12,<5" },
     { name = "uvicorn", marker = "extra == 'server'", specifier = ">=0.34,<1" },
 ]
-provides-extras = ["server", "medical"]
+provides-extras = ["server"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -454,6 +450,10 @@ dev = [
     { name = "pyright", specifier = "==1.1.414" },
     { name = "pytest", specifier = "==9.1.1" },
     { name = "ruff", specifier = "==0.15.21" },
+]
+medical = [
+    { name = "fsspec", specifier = "==2026.9.0" },
+    { name = "torch", specifier = "==2.14.1" },
 ]
 
 [[package]]

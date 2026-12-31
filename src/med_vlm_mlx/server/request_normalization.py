@@ -16,7 +16,6 @@ from med_vlm_mlx.server.generation import (
     get_server_thinking_end_token,
     get_server_thinking_start_token,
 )
-from med_vlm_mlx.server.runtime import runtime
 
 _JSON_VALUE = TypeAdapter(JSONValue)
 _OPTIONAL_INT = TypeAdapter(int | None)
@@ -56,15 +55,12 @@ def chat_message_to_prompt(message: JSONObject) -> JSONObject:
 
 def normalize_instruction_messages(
     chat_messages: list[JSONObject],
-    instructions: str | None = None,
 ) -> str | None:
     """Move all system/developer content into one leading system message.
 
-    Explicit ``instructions`` come first, followed by nonempty message content
-    in conversation order, separated by blank lines. The supplied message list is
-    mutated in place; the combined instruction string (or None) is returned.
+    Preserve the order of nonempty messages, separated by blank lines.
     """
-    instruction_parts = [instructions] if instructions else []
+    instruction_parts: list[str] = []
     conversation: list[JSONObject] = []
 
     for message in chat_messages:
@@ -141,17 +137,6 @@ def _standard_reasoning_control(
     return None, None, False
 
 
-def _model_config_field_or_default(
-    processor: object, field_name: str, default: JSONValue
-) -> JSONValue:
-    config = getattr(processor, "config", None) if processor is not None else None
-    if config is None:
-        config = runtime.model_cache.for_kind().get("config")
-    return _JSON_VALUE.validate_python(
-        getattr(config, field_name, default), strict=True
-    )
-
-
 def as_plain_dict(value: object) -> JSONValue:
     """Normalize model-backed wire values and validate their JSON representation."""
     if isinstance(value, BaseModel):
@@ -166,8 +151,6 @@ def build_gen_args(
     """Build generation arguments from a compatible API request."""
     config = getattr(processor, "config", None) if processor is not None else None
     max_tokens = getattr(request, "max_tokens", None)
-    if max_tokens is None:
-        max_tokens = getattr(request, "max_output_tokens", None)
     if max_tokens is None:
         max_tokens = get_server_max_tokens()
     standard_reasoning, reasoning_effort, has_standard_reasoning = (
@@ -185,24 +168,17 @@ def build_gen_args(
         # Preserve a model template's native default when the server default is
         # off and the request did not express a reasoning preference.
         template_reasoning = True if server_enable_thinking else None
-    default_temperature = _model_config_field_or_default(
-        processor, "temperature", DEFAULT_TEMPERATURE
-    )
-    default_top_p = _model_config_field_or_default(processor, "top_p", DEFAULT_TOP_P)
-    default_top_k = _model_config_field_or_default(processor, "top_k", 0)
-    if _model_config_field_or_default(processor, "do_sample", None) is False:
-        default_temperature = 0.0
     args = GenerationArguments(
         max_tokens=_INT.validate_python(max_tokens, strict=True),
         temperature=_FLOAT.validate_python(
-            _request_field_or_default(request, "temperature", default_temperature),
+            _request_field_or_default(request, "temperature", DEFAULT_TEMPERATURE),
             strict=True,
         ),
         top_p=_FLOAT.validate_python(
-            _request_field_or_default(request, "top_p", default_top_p), strict=True
+            _request_field_or_default(request, "top_p", DEFAULT_TOP_P), strict=True
         ),
         top_k=_INT.validate_python(
-            _request_field_or_default(request, "top_k", default_top_k), strict=True
+            _request_field_or_default(request, "top_k", 0), strict=True
         ),
         seed=_OPTIONAL_INT.validate_python(getattr(request, "seed", None), strict=True),
         logprobs=_BOOL.validate_python(

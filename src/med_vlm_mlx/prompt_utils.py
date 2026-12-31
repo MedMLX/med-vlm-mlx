@@ -13,7 +13,6 @@ from med_vlm_mlx.contracts import (
     JSONObject,
     JSONValue,
     ProcessedInputs,
-    is_json_object,
 )
 from med_vlm_mlx.models.base import BaseModelConfig
 from med_vlm_mlx.models.protocols import GenerationConfigLike
@@ -169,17 +168,17 @@ class MessageFormatter:
                 lambda _: dict[str, JSONValue](type="image"),
                 include_images,
             )
+            markers: list[JSONValue] = [{"type": "image"} for _ in range(missing)]
             return {
                 "role": role,
-                "content": [
-                    *native_parts,
-                    *({"type": "image"} for _ in range(missing)),
-                ],
+                "content": [*native_parts, *markers] if explicit else [*markers, *native_parts],
             }
         parts, _ = self._content_parts(
             prompt, str, lambda _: "<start_of_image>", include_images
         )
-        return {"role": role, "content": "".join(parts) + "<start_of_image>" * missing}
+        image_tokens = "<start_of_image>" * missing
+        text = "".join(parts)
+        return {"role": role, "content": text + image_tokens if explicit else image_tokens + text}
 
 
 def get_message_json(
@@ -193,60 +192,6 @@ def get_message_json(
     return MessageFormatter(model_name).format_message(
         prompt, role, skip_image_token, num_images
     )
-
-
-def _marker_token(processor: object, kind: str) -> str:
-    token = getattr(processor, f"{kind}_token", None)
-    if not isinstance(token, str) or not token:
-        token = getattr(getattr(processor, "tokenizer", None), f"{kind}_token", None)
-    return token if isinstance(token, str) and token else f"<{kind}>"
-
-
-def _flatten_content(content: JSONValue, image_token: str) -> str:
-    if not isinstance(content, list):
-        return extract_text_from_content(content)
-    reject_unsupported_media(content)
-    parts: list[str] = []
-    previous_marker = False
-    for item in content:
-        if not isinstance(item, dict):
-            raise TypeError("Message content parts must be objects")
-        kind = item.get("type")
-        part = (
-            image_token
-            if kind in ("image", "image_url", "input_image")
-            else _part_text(item)
-        )
-        if part and previous_marker and part != image_token and not part[0].isspace():
-            parts.append(" ")
-        parts.append(part)
-        previous_marker = part == image_token
-    return "".join(parts).strip()
-
-
-def _plain_prompt(
-    processor: object, messages: list[JSONObject], add_generation_prompt: bool
-) -> str:
-    pairs = [
-        (
-            _message_role(message),
-            _flatten_content(message.get("content"), _marker_token(processor, "image")),
-        )
-        for message in messages
-    ]
-    if len(pairs) == 1 and pairs[0][0] == "user":
-        return pairs[0][1]
-    lines = [
-        (
-            f"{role.capitalize()}: {content}".rstrip()
-            if role in ("system", "user", "assistant")
-            else content
-        )
-        for role, content in pairs
-    ]
-    if add_generation_prompt and pairs:
-        lines.append("Assistant:")
-    return "\n".join(lines).strip()
 
 
 def _template_processor(
@@ -279,23 +224,6 @@ def _supports_template_kw(processor: TemplateProcessor, name: str) -> bool:
     )
 
 
-def _template_references_kw(
-    processor: TemplateProcessor, override: JSONValue, name: str
-) -> bool:
-    for template in (
-        override,
-        getattr(processor, "chat_template", None),
-        getattr(getattr(processor, "tokenizer", None), "chat_template", None),
-    ):
-        if isinstance(template, str) and name in template:
-            return True
-        if is_json_object(template) and any(
-            isinstance(value, str) and name in value for value in template.values()
-        ):
-            return True
-    return False
-
-
 def get_chat_template(
     processor: object,
     messages: list[JSONObject],
@@ -306,20 +234,12 @@ def get_chat_template(
     """Render configured native templates; propagate their errors unchanged."""
     native = _template_processor(processor, kwargs.get("chat_template"))
     if native is None:
-        return _plain_prompt(processor, messages, add_generation_prompt)
+        raise ValueError("MedGemma requires a chat template")
     options = dict(kwargs)
     if "enable_thinking" not in options and _supports_template_kw(
         native, "enable_thinking"
     ):
         options["enable_thinking"] = False
-    if (
-        "thinking_mode" not in options
-        and options.get("enable_thinking") is True
-        and _template_references_kw(
-            native, options.get("chat_template"), "thinking_mode"
-        )
-    ):
-        options["thinking_mode"] = "enabled"
     return native.apply_chat_template(
         messages,
         tokenize=tokenize,
@@ -376,7 +296,7 @@ def _format_messages(
             _content_media_count(
                 message.get("content"), ("image", "image_url", "input_image")
             )
-            if _message_role(message) not in ("system", "assistant")
+            if _message_role(message) == "user"
             else 0
         )
         for message in originals
@@ -384,11 +304,14 @@ def _format_messages(
     users = [
         i
         for i, message in enumerate(originals)
-        if _message_role(message) not in ("system", "assistant")
+        if _message_role(message) == "user"
     ]
-    last_user = users[-1] if users else -1
-    if last_user >= 0:
-        counts[last_user] += max(0, num_images - sum(counts))
+    marked = sum(counts)
+    if num_images > marked:
+        if not users:
+            raise ValueError("Images require a user turn")
+        # Keep side-channel images in order when the prompt marks only some of them.
+        counts[users[-1] if marked else users[0]] += num_images - marked
     messages: list[JSONObject] = []
     for i, message in enumerate(originals):
         role = _message_role(message)
@@ -416,7 +339,7 @@ def apply_chat_template(
     """Render medical messages with native Gemma image tokens.
 
     Explicit image markers consume side-channel images on their original turn;
-    remaining images attach to the last user turn. Gemma 4 also accepts tool turns.
+    with no markers, images precede the first user prompt. Gemma 4 also accepts tool turns.
     """
     model_type = (
         config.get("model_type")
@@ -448,14 +371,8 @@ def apply_chat_template(
         if missing < 0:
             raise ValueError("More image markers than supplied images")
         if missing:
-            index = next(
-                (
-                    i
-                    for i in reversed(range(len(messages)))
-                    if messages[i].get("role") == "user"
-                ),
-                None,
-            )
+            users = [i for i, msg in enumerate(messages) if msg.get("role") == "user"]
+            index = (users[0] if missing == num_images else users[-1]) if users else None
             if index is None:
                 raise ValueError("Images require a user turn")
             message = messages[index]
@@ -466,7 +383,10 @@ def apply_chat_template(
                 else [{"type": "text", "text": content}]
             )
             images: list[JSONValue] = [{"type": "image"} for _ in range(missing)]
-            messages[index] = {**message, "content": images + parts}
+            messages[index] = {
+                **message,
+                "content": images + parts if missing == num_images else parts + images,
+            }
         if return_messages:
             return messages
         kwargs.setdefault("enable_thinking", False)

@@ -11,6 +11,7 @@ from typing import Protocol, runtime_checkable
 
 import mlx.core as mx
 import mlx.nn as nn
+from _medgemma_gemma4.experts import QuantizedSwitchLinear, SwitchLinear
 from mlx.utils import tree_flatten, tree_reduce, tree_unflatten
 
 from med_vlm_mlx.contracts import JSONObject, QuantizationOptions
@@ -215,9 +216,7 @@ def quantize_model(
 
 def dequantize_model(model: nn.Module) -> nn.Module:
     """
-    Dequantize MLX quantized linear and embedding layers in the model.
-
-    ``OneBitLinear`` and ``OneBitEmbedding`` are not converted by this helper.
+    Restore floating-point linear, embedding and Gemma 4 expert layers.
 
     Args:
         model (nn.Module): The model with quantized layers.
@@ -227,7 +226,9 @@ def dequantize_model(model: nn.Module) -> nn.Module:
     """
     dequantize_layers: list[tuple[str, nn.Module]] = []
     for name, module in model.named_modules():
-        if not isinstance(module, (nn.QuantizedLinear, nn.QuantizedEmbedding)):
+        if not isinstance(
+            module, (nn.QuantizedLinear, nn.QuantizedEmbedding, QuantizedSwitchLinear)
+        ):
             continue
         weight = mx.dequantize(
             module.weight,
@@ -237,10 +238,15 @@ def dequantize_model(model: nn.Module) -> nn.Module:
             module.bits,
             module.mode,
         )
-        m: nn.Linear | nn.Embedding
+        m: nn.Linear | nn.Embedding | SwitchLinear
         if isinstance(module, nn.QuantizedEmbedding):
             num_embeddings, dims = weight.shape
             m = nn.Embedding(num_embeddings, dims)
+        elif isinstance(module, QuantizedSwitchLinear):
+            experts, output_dims, input_dims = weight.shape
+            m = SwitchLinear(input_dims, output_dims, experts, bias="bias" in module)
+            if "bias" in module:
+                m.bias = module.bias
         else:
             output_dims, input_dims = weight.shape
             m = nn.Linear(input_dims, output_dims, bias="bias" in module)

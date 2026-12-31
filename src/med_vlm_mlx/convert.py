@@ -231,7 +231,7 @@ def convert(
 
     Args:
         hf_path: Local model directory or Hugging Face model ID.
-        mlx_path: Output directory.
+        mlx_path: Output directory separate from the source tree.
         quantize: Quantize the weights; mutually exclusive with ``dequantize``.
         q_group_size: Quantization group size; ``None`` selects the default for
             ``q_mode``.
@@ -241,16 +241,21 @@ def convert(
         dtype: Cast floating parameters to this dtype; defaults to the
             checkpoint's declared dtype.
         revision: Hub revision when ``hf_path`` is a Hub ID.
-        dequantize: Dequantize supported MLX quantized layers. The saved
-            configuration retains its original quantization metadata.
+        dequantize: Dequantize supported MLX quantized layers. Remove quantization
+            metadata from the saved configuration.
         quant_predicate: Name of a mixed-bit recipe such as ``mixed_4_6``.
 
     Raises:
-        ValueError: If both ``quantize`` and ``dequantize`` are set, the model
-            type is unsupported, or the recipe is invalid.
+        ValueError: If the source and output trees overlap, both ``quantize``
+            and ``dequantize`` are set, the model type is unsupported, or the
+            recipe is invalid.
     """
     print("[INFO] Loading")
     model_path = get_model_path(hf_path, revision=revision)
+    source = model_path.resolve()
+    output_path = Path(mlx_path).resolve()
+    if output_path.is_relative_to(source) or source.is_relative_to(output_path):
+        raise ValueError("Conversion output must be separate from the source directory")
     model, config, processor = fetch_from_hub(
         model_path, lazy=True, trust_remote_code=False
     )
@@ -298,9 +303,11 @@ def convert(
 
         print("[INFO] Dequantizing")
         target = dequantize_model(target)
+        config.pop("quantization", None)
+        config.pop("quantization_config", None)
 
     _save_conversion(
-        model_path, Path(mlx_path), target, processor, config, hf_path
+        model_path, output_path, target, processor, config, hf_path
     )
 
 

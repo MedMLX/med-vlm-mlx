@@ -65,6 +65,7 @@ from med_vlm_mlx.tool_calls import required_processor
 from med_vlm_mlx.utils import (
     load,
     prepare_inputs,
+    should_add_special_tokens,
 )
 
 if TYPE_CHECKING:
@@ -811,6 +812,8 @@ class ResponseGenerator:
         prompt: str,
         images: list[ImageSource] | None = None,
         args: GenerationArguments | None = None,
+        *,
+        cancelled: Event | None = None,
     ) -> tuple[GenerationContext, _TokenIterator]:
         """Prepare and enqueue a request, then wait for its worker context.
 
@@ -840,6 +843,7 @@ class ResponseGenerator:
             images=images,
             request_id=request_id,
             queued_at=request_started_at,
+            cancelled=cancelled if cancelled is not None else Event(),
         )
         self._enqueue_request(queued_request)
         logger.info(
@@ -880,12 +884,7 @@ class ResponseGenerator:
         """
         assert self.model is not None
         assert self.processor is not None
-        add_special_tokens = (
-            getattr(self.processor, "chat_template", None) is None
-            if self.model.config.model_type
-            in ["gemma3", "gemma3n", "gemma4", "gemma4_unified"]
-            else True
-        )
+        add_special_tokens = should_add_special_tokens(self.model.config.model_type, self.processor)
         image_token_index = getattr(self.model.config, "image_token_index", None)
         return prepare_inputs(
             self.processor,
@@ -1059,6 +1058,9 @@ class ResponseGenerator:
         assert processor is not None
         uid = request.uid
         try:
+            if request.cancelled.is_set():
+                request.rqueue.put(GenerationContext(uid, request.prompt_tokens))
+                return
             args = request.args
             info = self._log_prefill_started(request)
             opts = args.to_generate_kwargs()

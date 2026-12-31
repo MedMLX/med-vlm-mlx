@@ -7,7 +7,7 @@ import json
 import logging
 import os
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import (
     Literal,
@@ -26,8 +26,6 @@ class KnobSpec(TypedDict):
 
     type: KnobType
     default: SettingValue
-    reload_kinds: tuple[str, ...]
-    allowed: list[str] | None
     help: str
 
 
@@ -55,49 +53,22 @@ class KnobRejection(TypedDict):
 _json_int = cast(Callable[[JSONValue], int], int)
 _json_float = cast(Callable[[JSONValue], float], float)
 
-TEXT_KINDS: tuple[str, ...] = ("text_generation",)
-
 DEFAULT_TOKEN_QUEUE_TIMEOUT = 600.0
 
 logger = logging.getLogger("med_vlm_mlx.server")
 
-# name, type, default, reload kinds, allowed (None = free), help
-KNOBS: tuple[
-    tuple[str, KnobType, SettingValue, tuple[str, ...], tuple[str, ...] | None, str],
-    ...,
-] = (
-    (
-        "token_queue_timeout",
-        "float_or_none",
-        DEFAULT_TOKEN_QUEUE_TIMEOUT,
-        TEXT_KINDS,
-        None,
-        "Token queue wait timeout in seconds; null disables the timeout.",
-    ),
-    (
-        "vision_cache_size",
-        "int",
-        20,
-        TEXT_KINDS,
-        None,
-        "Vision feature cache capacity.",
-    ),
-)
-
 _KNOB_SPEC: dict[str, KnobSpec] = {
-    name: {
-        "type": kind,
-        "default": default,
-        "reload_kinds": kinds,
-        "allowed": list(allowed) if allowed is not None else None,
-        "help": help_text,
-    }
-    for (name, kind, default, kinds, allowed, help_text) in KNOBS
+    "token_queue_timeout": {
+        "type": "float_or_none",
+        "default": DEFAULT_TOKEN_QUEUE_TIMEOUT,
+        "help": "Token queue wait timeout in seconds. Use null to disable the timeout.",
+    },
+    "vision_cache_size": {
+        "type": "int",
+        "default": 20,
+        "help": "Vision feature cache capacity.",
+    },
 }
-
-# Knobs that are naturally live (applied per request) and must never trigger a
-# model reload, so they are excluded from the cache-key fingerprint.
-_LIVE_KNOBS: tuple[str, ...] = ("token_queue_timeout",)
 
 
 def _env_token_queue_timeout() -> float | None:
@@ -155,8 +126,8 @@ class RuntimeConfig:
                 "name": name,
                 "type": spec["type"],
                 "default": spec["default"],
-                "reload_kinds": list(spec["reload_kinds"]),
-                "allowed": spec["allowed"],
+                "reload_kinds": sorted(self.reload_kinds({name: spec["default"]})),
+                "allowed": None,
                 "help": spec["help"],
             }
             for name, spec in _KNOB_SPEC.items()
@@ -209,40 +180,16 @@ class RuntimeConfig:
                 applied[name] = value
         return applied, rejected
 
-    def _in_cache_key(self, name: str) -> bool:
-        # Callers must hold self._lock. A knob outside the cache key cannot
-        # change the fingerprint, so changing it never reloads a model.
-        return name not in _LIVE_KNOBS
-
-    def reload_kinds(self, applied: dict[str, SettingValue]) -> set[str]:
-        """Return the model kinds that must reload after ``applied`` changes."""
-        kinds: set[str] = set()
+    def fingerprint(self) -> str:
+        """Identify the settings used when loading the model."""
         with self._lock:
-            for name in applied:
-                if not self._in_cache_key(name):
-                    continue
-                kinds.update(_KNOB_SPEC[name]["reload_kinds"])
-        return kinds
-
-    def fingerprint(self, kinds: Iterable[str] | None = None) -> str:
-        """Hash the cache-affecting settings for ``kinds``, or for every kind.
-
-        Settings applied live per request are excluded, so changing them never
-        produces a new cache key.
-        """
-        kind_set = set(kinds) if kinds is not None else None
-        items: list[tuple[str, SettingValue]] = []
-        with self._lock:
-            for name in _KNOB_SPEC:
-                if not self._in_cache_key(name):
-                    continue
-                spec = _KNOB_SPEC[name]
-                if kind_set is not None and not (set(spec["reload_kinds"]) & kind_set):
-                    continue
-                value = getattr(self, name)
-                items.append((name, value))
-        blob = json.dumps(sorted(items), sort_keys=True, allow_nan=False).encode()
+            blob = json.dumps([("vision_cache_size", self.vision_cache_size)]).encode()
         return hashlib.sha256(blob).hexdigest()
+
+    @staticmethod
+    def reload_kinds(applied: dict[str, SettingValue]) -> set[str]:
+        """Queue timeouts apply immediately. Only the vision cache needs a reload."""
+        return {"text_generation"} if "vision_cache_size" in applied else set()
 
 
 def _coerce(kind: KnobType, raw: JSONValue) -> SettingValue:

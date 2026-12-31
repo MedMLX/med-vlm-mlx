@@ -1,17 +1,23 @@
 """Saved native checkpoints load exactly and strict loading rejects missing weights."""
 
+import importlib
 import json
 from dataclasses import asdict
 from pathlib import Path
 
 import mlx.core as mx
+import mlx.nn as nn
 import pytest
+from _medgemma_gemma4.experts import SwitchLinear
 from mlx.utils import tree_flatten
 
 from med_vlm_mlx.contracts import JSONObject, evaluate, save_safetensors
+from med_vlm_mlx.convert import convert
+from med_vlm_mlx.medmlx import estimate_peak_bytes
 from med_vlm_mlx.models.gemma3 import Model as GemmaModel
 from med_vlm_mlx.models.gemma3 import ModelConfig as GemmaConfig
-from med_vlm_mlx.utils import load_model, save_weights
+from med_vlm_mlx.quant_utils import dequantize_model
+from med_vlm_mlx.utils import load_config, load_model, save_weights
 
 
 def _checkpoint_config() -> JSONObject:
@@ -28,6 +34,68 @@ def _checkpoint_config() -> JSONObject:
     config: JSONObject = {"model_type": "gemma3", "text_config": text}
     config |= {"vision_config": vision, "image_token_index": 63}
     return config
+
+
+def test_conversion_rejects_source_alias_before_writing(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(source, target_is_directory=True)
+    with pytest.raises(ValueError, match="separate from the source"):
+        convert(str(source), str(alias))
+
+
+def test_mixed_precision_dequantization_reloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Processor:
+        def save_pretrained(self, save_directory: Path) -> list[str]:
+            return []
+
+    def fetch(path: Path, **kwargs: object) -> tuple[object, JSONObject, Processor]:
+        return load_model(path), load_config(path), Processor()
+
+    def skip_card(*_args: object) -> None:
+        pass
+
+    module = importlib.import_module("med_vlm_mlx.convert")
+    monkeypatch.setattr(module, "fetch_from_hub", fetch)
+    monkeypatch.setattr(module, "create_model_card", skip_card)
+    config = _checkpoint_config()
+    text = config["text_config"]
+    assert isinstance(text, dict)
+    text.update(hidden_size=64, intermediate_size=128, num_hidden_layers=2, head_dim=32)
+    source, mixed, plain = (tmp_path / name for name in ("source", "mixed", "plain"))
+    save_weights(source, GemmaModel(GemmaConfig.from_dict(config)))
+    (source / "config.json").write_text(json.dumps(config))
+    convert(str(source), str(mixed), quantize=True, quant_predicate="mixed_4_8")
+    convert(str(mixed), str(plain), dequantize=True)
+    restored = load_model(plain)
+    logits = restored.language_model(mx.array([[1, 2]])).logits
+    assert mx.all(mx.isfinite(logits)).item()
+
+
+def test_dequantization_restores_every_expert_matrix() -> None:
+    quantized = SwitchLinear(64, 8, 3, bias=False).to_quantized()
+    expected = mx.dequantize(quantized.weight, quantized.scales, quantized.biases)
+    container = nn.Module()
+    container["experts"] = quantized
+    restored = dequantize_model(container)["experts"]
+    assert isinstance(restored, SwitchLinear)
+    assert mx.array_equal(restored.weight, expected).item()
+
+
+def test_estimate_reserves_space_beyond_all_weight_shards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import med_vlm_mlx.medmlx as adapter
+
+    monkeypatch.setattr(adapter, "_VARIANT_PEAK_GB", {"gemma3-4b": 0.0000045})
+    (tmp_path / "config.json").write_text('{"model_type": "gemma3"}')
+    for shard in ("a", "b"):
+        (tmp_path / f"{shard}.safetensors").write_bytes(bytes(3000))
+    estimate = estimate_peak_bytes(arguments={"weights_path": tmp_path}, images=(), device={})
+    assert estimate is not None and estimate > 6000
 
 
 def test_saved_native_checkpoint_preserves_parameters_and_logits(

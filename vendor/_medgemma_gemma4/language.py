@@ -12,7 +12,6 @@ from med_vlm_mlx.contracts import JSONValue, ModelArgument
 from med_vlm_mlx.models.base import (
     LanguageModelOutput,
     create_attention_mask,
-    create_causal_mask,
     scaled_dot_product_attention,
 )
 from med_vlm_mlx.models.cache import (
@@ -178,12 +177,7 @@ class Experts(nn.Module):
 
 
 class Attention(nn.Module):
-    def __init__(
-        self,
-        config: TextConfig,
-        layer_idx: int,
-        kv_shared_only: bool = False,
-    ):
+    def __init__(self, config: TextConfig, layer_idx: int):
         super().__init__()
         self.config = config
         self.layer_idx = layer_idx
@@ -191,7 +185,6 @@ class Attention(nn.Module):
             raise ValueError("Attention requires layer_types in TextConfig")
         self.layer_type = config.layer_types[layer_idx]
         self.is_sliding = self.layer_type == "sliding_attention"
-        self.kv_shared_only = kv_shared_only
 
         self.head_dim = (
             config.global_head_dim
@@ -220,7 +213,9 @@ class Attention(nn.Module):
         self.scale = 1.0
 
         self.q_proj = nn.Linear(dim, self.n_heads * self.head_dim, bias=False)
-        if not kv_shared_only:
+        first_shared = config.num_hidden_layers - config.num_kv_shared_layers
+        self.is_kv_shared_layer = layer_idx >= first_shared > 0
+        if not self.is_kv_shared_layer:
             self.k_proj = nn.Linear(dim, self.n_kv_heads * self.head_dim, bias=False)
             if not self.use_k_eq_v:
                 self.v_proj = nn.Linear(
@@ -229,7 +224,7 @@ class Attention(nn.Module):
         self.o_proj = nn.Linear(self.n_heads * self.head_dim, dim, bias=False)
 
         self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
-        if not kv_shared_only:
+        if not self.is_kv_shared_layer:
             self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
             self.v_norm = RMSNormNoScale(self.head_dim, eps=config.rms_norm_eps)
 
@@ -252,12 +247,6 @@ class Attention(nn.Module):
             scaling_config=rope_params,
             max_position_embeddings=config.max_position_embeddings,
         )
-
-        # KV sharing (2B/4B models)
-        first_kv_shared_layer_idx = config.num_hidden_layers - getattr(
-            config, "num_kv_shared_layers", 0
-        )
-        self.is_kv_shared_layer = layer_idx >= first_kv_shared_layer_idx > 0
 
     def __call__(
         self,
@@ -320,19 +309,14 @@ class Attention(nn.Module):
 
 
 class DecoderLayer(nn.Module):
-    def __init__(
-        self,
-        config: TextConfig,
-        layer_idx: int,
-        kv_shared_only: bool = False,
-    ):
+    def __init__(self, config: TextConfig, layer_idx: int):
         super().__init__()
         self.config = config
         self.layer_idx = layer_idx
         if config.layer_types is None:
             raise ValueError("DecoderLayer requires layer_types in TextConfig")
         self.layer_type = config.layer_types[layer_idx]
-        self.self_attn = Attention(config, layer_idx, kv_shared_only=kv_shared_only)
+        self.self_attn = Attention(config, layer_idx)
         self.mlp = MLP(config, layer_idx)
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
@@ -469,7 +453,7 @@ class DecoderLayer(nn.Module):
 
 
 class Gemma4TextModel(nn.Module):
-    def __init__(self, config: TextConfig, kv_shared_only: bool = False):
+    def __init__(self, config: TextConfig):
         super().__init__()
         self.config = config
         self.vocab_size = config.vocab_size
@@ -482,12 +466,7 @@ class Gemma4TextModel(nn.Module):
         num_kv_shared = getattr(config, "num_kv_shared_layers", 0)
         first_kv_shared = config.num_hidden_layers - num_kv_shared
         self.layers = [
-            DecoderLayer(
-                config,
-                layer_idx=i,
-                kv_shared_only=kv_shared_only
-                or (num_kv_shared > 0 and i >= first_kv_shared),
-            )
+            DecoderLayer(config, layer_idx=i)
             for i in range(config.num_hidden_layers)
         ]
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -575,23 +554,23 @@ class Gemma4TextModel(nn.Module):
         group_ids = mx.cumsum(starts.astype(mx.int32), axis=1) - 1
         return mx.where(is_vision, group_ids, mx.zeros_like(group_ids) - 1)
 
-    def _apply_blockwise_bidirectional_overlay(
-        self,
-        base_mask: mx.array,
-        mm_token_type_ids: mx.array | None,
-    ) -> mx.array:
-        if mm_token_type_ids is None:
-            return base_mask
-        if mm_token_type_ids.shape[1] != base_mask.shape[-1]:
-            return base_mask
-        if base_mask.shape[-2] != base_mask.shape[-1]:
-            return base_mask
+    def _image_overlay(self, mm_token_type_ids: mx.array | None) -> mx.array | None:
+        """Mark, as ``[B, 1, L, L]``, the later tokens of an image that its own tokens see.
 
-        block_sequence_ids = self._block_sequence_ids_for_mask(mm_token_type_ids)
-        q_blocks = mx.expand_dims(block_sequence_ids, -1)
-        k_blocks = mx.expand_dims(block_sequence_ids, -2)
-        same_block = (q_blocks != -1) & (q_blocks == k_blocks)
-        return base_mask | mx.expand_dims(same_block, 1)
+        Returns ``None`` when the model or the prompt has no bidirectional images.
+        """
+        if (
+            mm_token_type_ids is None
+            or getattr(self.config, "use_bidirectional_attention", None) != "vision"
+        ):
+            return None
+        blocks = self._block_sequence_ids_for_mask(mm_token_type_ids)
+        if int(cast(int, mx.max(blocks).item())) < 0:
+            return None
+        queries = mx.expand_dims(blocks, -1)
+        same_block = (queries != -1) & (queries == mx.expand_dims(blocks, -2))
+        index = mx.arange(blocks.shape[1])
+        return mx.expand_dims(same_block & (index[None, :] > index[:, None]), 1)
 
     def _make_masks(
         self,
@@ -599,76 +578,37 @@ class Gemma4TextModel(nn.Module):
         cache: Sequence[KVCache | RotatingKVCache | None],
         mm_token_type_ids: mx.array | None = None,
     ) -> list[mx.array | str | None]:
-        """Create attention masks, deduplicated by layer type."""
-        mask: dict[str, mx.array | str | None] = {}
-        masks: list[mx.array | str | None] = []
-        has_visual_tokens = (
-            mm_token_type_ids is not None
-            and int(
-                cast(
-                    int,
-                    mx.sum((mm_token_type_ids == 1) | (mm_token_type_ids == 2)).item(),
-                )
-            )
-            > 0
-        )
-        # Audio spans are sequential; keep mixed image+audio prompts causal to
-        # avoid the vision block overlay dominating quantized unified models.
-        use_bidirectional_vision = (
-            getattr(self.config, "use_bidirectional_attention", None) == "vision"
-            and mm_token_type_ids is not None
-            and has_visual_tokens
-            and h.shape[1] > 1
-        )
+        """Return the attention mask of each layer, shared by layers of one type.
+
+        Full-attention layers are causal. Sliding layers are causal within the
+        window. For ``use_bidirectional_attention="vision"``, the tokens of an
+        image also see the later tokens of that image.
+        """
+        length = h.shape[1]
+        overlay = self._image_overlay(mm_token_type_ids) if length > 1 else None
+        masks: dict[str, mx.array | str | None] = {}
         for layer, c in zip(self.layers, cache, strict=True):
-            if layer.layer_type not in mask:
-                if layer.layer_type == "full_attention":
-                    # Full attention can use MLX's causal mask even when
-                    # prefilling against an existing KV prefix. Only materialize
-                    # a mask for the Gemma 4 vision bidirectional overlay.
-                    return_array = use_bidirectional_vision
-                    mask["full_attention"] = create_attention_mask(
-                        h, c, return_array=return_array
-                    )
-                elif layer.layer_type == "sliding_attention":
-                    if not use_bidirectional_vision and h.shape[1] > 1:
-                        # Multi-token temporal caches apply the sliding window
-                        # natively in SDPA without materializing an [1,1,L,L] mask.
-                        mask["sliding_attention"] = "causal"
-                    else:
-                        return_array = (
-                            (
-                                h.shape[1] > 1
-                                and c is not None
-                                and int(cast(int, mx.max(mx.array(c.offset)).item())) > 0
-                            )
-                            or use_bidirectional_vision
-                            or h.shape[1] > self.window_size
-                        )
-                        mask["sliding_attention"] = create_attention_mask(
-                            h, c, window_size=self.window_size, return_array=return_array
-                        )
-                if (
-                    use_bidirectional_vision
-                    and isinstance(mask[layer.layer_type], str)
-                    and mask[layer.layer_type] == "causal"
-                ):
-                    window = (
-                        self.window_size
-                        if layer.layer_type == "sliding_attention"
-                        else None
-                    )
-                    mask[layer.layer_type] = create_causal_mask(
-                        h.shape[1], window_size=window
-                    )
-                layer_mask = mask[layer.layer_type]
-                if use_bidirectional_vision and isinstance(layer_mask, mx.array):
-                    mask[layer.layer_type] = self._apply_blockwise_bidirectional_overlay(
-                        layer_mask,
-                        mm_token_type_ids,
-                    )
-            masks.append(mask[layer.layer_type])
-        return masks
+            if layer.layer_type in masks:
+                continue
+            if layer.layer_type == "full_attention":
+                masks[layer.layer_type] = create_attention_mask(h, c)
+            elif length == 1:
+                masks[layer.layer_type] = create_attention_mask(
+                    h, c, window_size=self.window_size
+                )
+            elif overlay is None:
+                # SDPA applies the sliding window natively.
+                masks[layer.layer_type] = "causal"
+            else:
+                window = create_attention_mask(
+                    h, c, window_size=self.window_size, return_array=True
+                )
+                assert isinstance(window, mx.array)
+                cached = window.shape[-1] - length
+                masks[layer.layer_type] = window | mx.pad(
+                    overlay, [(0, 0), (0, 0), (0, 0), (cached, 0)]
+                )
+        return [masks[layer.layer_type] for layer in self.layers]
 
     def __call__(
         self,
@@ -698,20 +638,6 @@ class Gemma4TextModel(nn.Module):
         if self.hidden_size_per_layer_input:
             if inputs is not None and per_layer_inputs is None:
                 per_layer_inputs = self.get_per_layer_inputs(inputs)
-            elif per_layer_inputs is not None:
-                target_len = h.shape[1]
-                if per_layer_inputs.shape[1] != target_len:
-                    cache_offset = next(
-                        (
-                            int(c.offset)
-                            for c in (cache or [])
-                            if c is not None and hasattr(c, "offset")
-                        ),
-                        0,
-                    )
-                    max_start = max(per_layer_inputs.shape[1] - target_len, 0)
-                    start = min(cache_offset, max_start)
-                    per_layer_inputs = per_layer_inputs[:, start : start + target_len]
             if per_layer_inputs is not None or inputs is not None:
                 per_layer_inputs = self.project_per_layer_inputs(h, per_layer_inputs)
 
@@ -800,8 +726,6 @@ class LanguageModel(nn.Module):
     ) -> bool:
         del input_ids, inputs_embeds, prompt_cache
         resolved_kwargs = prefill_kwargs or {}
-        if getattr(self, "no_chunked_prefill", False):
-            return False
 
         token_types = resolved_kwargs.get("mm_token_type_ids")
         if token_types is None:
@@ -814,10 +738,7 @@ class LanguageModel(nn.Module):
                 int(cast(int, mx.sum((token_types == 1) | (token_types == 2)).item()))
                 > 0
             )
-            has_audio = int(cast(int, mx.sum(token_types == 3).item())) > 0
-            if has_visual and not has_audio:
-                return False
-
+            return not has_visual
         return True
 
     def __call__(

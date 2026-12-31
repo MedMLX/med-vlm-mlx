@@ -90,7 +90,7 @@ These image-text checkpoints are subject to the
 | `--model` | `mlx-community/medgemma-1.5-4b-it-4bit` | Model folder or Hub ID; `--revision` pins a commit |
 | `--image` | | Image paths or URLs; prompts without images also work |
 | `--prompt` | | User prompt for one generation |
-| `--chat-jsonl` | Off | Read one chat or tool request per stdin line and write one assistant message per stdout line, reusing weights and caches until EOF |
+| `--chat-jsonl` | Off | Read one request per line and write one assistant message or error per line, reusing weights and caches until EOF |
 | `--system` | | System prompt |
 | `--max-tokens` | 2048 | Generation limit |
 | `--temperature` | 0 (greedy) | Sampling temperature |
@@ -167,10 +167,16 @@ constrains generation to one declared call, and `"none"` answers directly withou
 calling tools. Tool parameters use inline JSON schemas. Each call must receive a
 result before the conversation continues.
 
+Images passed through `image=` appear before the first user prompt. To place an
+image on a later turn or after text, include a `{"type": "image"}` part for each
+image in the message content and supply the images in that order.
+
 For a resident CLI session, run
 `med-vlm-mlx generate --model medgemma2 --image image.png --chat-jsonl`.
 Send a JSON object containing `messages` (and optional `tools`, `tool_choice`,
-`image`, and `max_tokens`) on each line. The HTTP endpoint accepts the same fields
+`image`, and `max_tokens`) on each line. Invalid requests and truncated answers
+produce a JSON object with an `error` field. The session continues on the next
+line. The HTTP endpoint accepts the same fields
 plus `model`. Use the same model ID on both requests and include the image as a
 base64 content part on its original user turn. Tool requests use non-streaming
 chat completions.
@@ -193,6 +199,10 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 The server binds 127.0.0.1:8080 by default; schemas are at `/docs` while it runs.
+Chat uses greedy decoding by default. Set either `max_tokens` or
+`max_completion_tokens` to limit the answer. Only one choice is supported.
+Custom stop sequences are unavailable. Send images only in user messages.
+To unload a model, send `POST /unload` with `Content-Type: application/json`.
 
 | Endpoint | Purpose |
 | :--- | :--- |

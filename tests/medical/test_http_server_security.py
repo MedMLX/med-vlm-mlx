@@ -1,6 +1,7 @@
 """The HTTP API keeps request images and network exposure at trusted boundaries."""
 
 import traceback
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -8,6 +9,7 @@ from pydantic import ValidationError
 
 from med_vlm_mlx.server.app import app
 from med_vlm_mlx.server.cli import parse_arguments
+from med_vlm_mlx.server.request_normalization import build_gen_args
 from med_vlm_mlx.server.schemas import ChatRequest
 from med_vlm_mlx.utils import load_image
 
@@ -52,6 +54,61 @@ def test_http_image_accepts_inline_data() -> None:
         ],
     }
     assert ChatRequest.model_validate(payload).messages[0].role == "user"
+
+
+def test_completion_limit_and_greedy_default_override_sampling_checkpoint() -> None:
+    request = ChatRequest.model_validate({
+        "model": "medgemma-2",
+        "messages": [{"role": "user", "content": "Describe."}],
+        "max_completion_tokens": 5,
+        "n": 1,
+    })
+    config = SimpleNamespace(temperature=1.0, top_p=0.95, top_k=64, do_sample=True)
+    args = build_gen_args(request, SimpleNamespace(config=config))
+    assert (args.max_tokens, args.temperature, args.top_p, args.top_k) == (5, 0.0, 1.0, 0)
+
+
+@pytest.mark.parametrize("options", [
+    {"n": 3}, {"stop": ["end"]}, {"max_tokens": 3, "max_completion_tokens": 4},
+    {"max_completion_tokens": 0},
+])
+def test_chat_rejects_unsupported_completion_controls(options: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        ChatRequest.model_validate({
+            "model": "medgemma",
+            "messages": [{"role": "user", "content": "Describe."}],
+            **options,
+        })
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("role", ["user", "assistant", "system", "tool"])
+def test_invalid_images_fail_before_model_loading(role: str, stream: bool) -> None:
+    part = {"type": "image_url", "image_url": {"url": "data:image/png;base64,YQ=="}}
+    with TestClient(app, base_url="http://localhost") as client:
+        response = client.post("/v1/chat/completions", json={
+            "model": "medgemma",
+            "messages": [{"role": role, "content": [part]}],
+            "stream": stream,
+        })
+    assert response.status_code == 400
+    assert ("Only user" if role != "user" else "Failed to load image") in response.text
+
+
+@pytest.mark.parametrize("field,value", [("top_p", 7), ("top_k", -3), ("temperature", -1)])
+def test_invalid_sampling_is_refused(field: str, value: int) -> None:
+    with pytest.raises(ValidationError, match=field):
+        ChatRequest.model_validate({
+            "model": "medgemma",
+            "messages": [{"role": "user", "content": "Describe."}],
+            field: value,
+        })
+
+
+def test_unload_requires_json_content_type() -> None:
+    with TestClient(app, base_url="http://localhost") as client:
+        assert client.post("/unload", headers={"Origin": "https://example.org"}).status_code == 415
+        assert client.post("/unload", json={}).status_code == 200
 
 
 @pytest.mark.parametrize("max_tokens", [0, -1])

@@ -274,11 +274,10 @@ def test_gemma_vision_cache_reuses_projected_features_and_invalidates(
     def encode(
         tower: VisionModel,
         x: mx.array,
-        output_hidden_states: bool | None = None,
-    ) -> tuple[mx.array, mx.array, tuple[mx.array, ...] | None]:
+    ) -> mx.array:
         nonlocal calls
         calls += 1
-        return original(tower, x, output_hidden_states=output_hidden_states)
+        return original(tower, x)
 
     monkeypatch.setattr(type(pair.model.vision_tower), "__call__", encode)
     hit = pair.model.get_input_embeddings(
@@ -407,8 +406,7 @@ def test_generation_entry_points_populate_and_reuse_vision_cache(
     def forbid_encoder(
         tower: VisionModel,
         x: mx.array,
-        output_hidden_states: bool | None = None,
-    ) -> tuple[mx.array, mx.array, tuple[mx.array, ...] | None]:
+    ) -> mx.array:
         raise AssertionError("A repeated request must reuse its image features")
 
     monkeypatch.setattr(VisionModel, "__call__", forbid_encoder)
@@ -994,9 +992,7 @@ def test_gemma_complete_vision_to_logits_matches_transformers(pair: GemmaPair) -
     assert_close(actual, expected)
     changed = host(pair.model(ids, -pixels, mask=mask).logits)
     assert np.max(np.abs(actual - changed)) > 1e-4, "Pixels must affect logits"
-    vision, _, _ = pair.model.vision_tower(
-        mx.transpose(pixels, (0, 2, 3, 1)), output_hidden_states=True
-    )
+    vision = pair.model.vision_tower(mx.transpose(pixels, (0, 2, 3, 1)))
     projected = host(pair.model.multi_modal_projector(vision))
     assert np.max(np.abs(projected)) > 1e-3, "Projector fixture must be nonzero"
     with torch.no_grad():

@@ -23,6 +23,7 @@ from med_vlm_mlx.generate import (
     DEFAULT_TOP_P,
 )
 from med_vlm_mlx.generate.ar import normalize_resize_shape
+from med_vlm_mlx.sample_utils import validate_sampling
 
 
 def get_server_max_tokens():
@@ -46,6 +47,7 @@ _TOOL_ITEM_TYPES = frozenset(
 # Removed features. Request models accept unknown fields, so these must fail
 # loudly instead of being dropped and changing what the caller asked for.
 _REMOVED_REQUEST_FIELDS = {
+    "stop": "custom stop sequences are unavailable",
     "context_management": "context compaction is outside the medical runtime",
     "adapter_path": "adapter loading is outside the medical runtime",
 }
@@ -112,6 +114,13 @@ def _reject_unsupported_inputs(cls: type[BaseModel], data: object) -> object:
     if not isinstance(data, dict):
         return data
     request = cast(dict[str, object], data)
+    if request.get("n") is not None and (type(request["n"]) is not int or request["n"] != 1):
+        raise ValueError("Only n=1 is supported")
+    if request.get("max_completion_tokens") is not None:
+        if request.get("max_tokens") is not None:
+            raise ValueError("Choose either max_tokens or max_completion_tokens")
+        request = dict(request)
+        request["max_tokens"] = request.pop("max_completion_tokens")
     for field in _TOOL_REQUEST_FIELDS:
         if request.get(field) is not None:
             raise ValueError(
@@ -332,7 +341,7 @@ class VLMRequest(FlexibleBaseModel):
         DEFAULT_TEMPERATURE, description="Temperature for sampling."
     )
     top_p: float = Field(DEFAULT_TOP_P, description="Top-p sampling.")
-    top_k: int = Field(0, description="Top-k sampling.")
+    top_k: int = Field(0, strict=True, description="Top-k sampling.")
     seed: int = Field(DEFAULT_SEED, description="Seed for random generation.")
     enable_thinking: bool | None = Field(
         default=None,
@@ -384,6 +393,12 @@ class VLMRequest(FlexibleBaseModel):
     def normalize_resize_shape_field(cls, value: object) -> tuple[int, int] | None:
         """Normalize one or two sizes to a ``(width, height)`` tuple."""
         return normalize_resize_shape(value)
+
+    @model_validator(mode="after")
+    def check_sampling(self):
+        """Reject invalid controls before resolving or loading the model."""
+        validate_sampling(self.temperature, self.top_p, self.top_k)
+        return self
 
 
 class GenerationRequest(VLMRequest):

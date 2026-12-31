@@ -33,30 +33,17 @@ class EncoderLayer(nn.Module):
 
 
 class Encoder(nn.Module):
-    """Apply SigLIP encoder layers, optionally retaining the input and each layer output."""
+    """Apply the SigLIP encoder layers."""
 
     def __init__(self, config: VisionConfig):
         """Create ``num_hidden_layers`` SigLIP encoder layers."""
         super().__init__()
         self.layers = [EncoderLayer(config) for _ in range(config.num_hidden_layers)]
 
-    def __call__(
-        self,
-        x: mx.array,
-        output_hidden_states: bool | None = None,
-        mask: mx.array | None = None,
-    ) -> tuple[mx.array, tuple[mx.array, ...] | None]:
-        """Run every layer and optionally return the input and layer states."""
-        encoder_states = (x,) if output_hidden_states else None
-        h = x
+    def __call__(self, x: mx.array) -> mx.array:
         for layer in self.layers:
-            x = layer(x, mask=mask)
-            if encoder_states is not None:
-                encoder_states = (*encoder_states, x)
-
-            h = x
-
-        return (h, encoder_states)
+            x = layer(x)
+        return x
 
 
 class VisionEmbeddings(nn.Module):
@@ -110,21 +97,8 @@ class SigLipVisionModel(nn.Module):
             config.hidden_size, eps=config.layer_norm_eps
         )
 
-    def __call__(
-        self,
-        x: mx.array,
-        output_hidden_states: bool | None = None,
-    ) -> tuple[mx.array, mx.array, tuple[mx.array, ...] | None]:
-        """Encode pixels and return normalized features, patches and states."""
-        x = self.embeddings(x)
-
-        encoder_outputs = self.encoder(
-            x=x, output_hidden_states=output_hidden_states, mask=None
-        )
-
-        pooler_output = self.post_layernorm(encoder_outputs[0])
-
-        return pooler_output, x, encoder_outputs[-1]
+    def __call__(self, x: mx.array) -> mx.array:
+        return self.post_layernorm(self.encoder(self.embeddings(x)))
 
 
 class VisionModel(nn.Module):
@@ -139,23 +113,9 @@ class VisionModel(nn.Module):
 
         self.vision_model = SigLipVisionModel(config)
 
-    def __call__(
-        self, x: mx.array, output_hidden_states: bool | None = None
-    ) -> tuple[mx.array, mx.array, tuple[mx.array, ...] | None]:
-        """Encode images with the SigLIP tower.
-
-        Args:
-            x: Channel-last pixels, normally ``(batch, image_size, image_size,
-                num_channels)`` as specified by the vision config.
-            output_hidden_states: Also return the per-layer hidden states.
-
-        Returns:
-            The final hidden states after ``post_layernorm``, shape
-            ``(batch, patches, hidden)`` (there is no pooling head); the patch
-            embeddings before the encoder; and the hidden states of the
-            embeddings and every layer, or ``None`` when not requested.
-        """
-        return self.vision_model(x, output_hidden_states)
+    def __call__(self, x: mx.array) -> mx.array:
+        """Encode channel-last images into normalized (batch, patches, hidden) features."""
+        return self.vision_model(x)
 
     def sanitize(self, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         """Transpose PyTorch patch-embedding weights into MLX channels-last layout."""

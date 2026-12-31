@@ -2,6 +2,7 @@
 
 """Samplers shared by generation paths."""
 
+import math
 from collections.abc import Callable
 from functools import partial
 
@@ -17,9 +18,19 @@ def clamp_temperature(temperature: float) -> float:
     return temperature
 
 
+def validate_sampling(temperature: float, top_p: float, top_k: int) -> None:
+    """Validate sampling controls even when decoding is greedy."""
+    if not math.isfinite(temperature) or temperature < 0:
+        raise ValueError("temperature must be nonnegative and finite")
+    if not 0 < top_p <= 1:
+        raise ValueError("top_p must be in (0, 1]")
+    if type(top_k) is not int or top_k < 0:
+        raise ValueError("top_k must be a nonnegative integer")
+
+
 def make_sampler(
     temp: float = 0.0,
-    top_p: float = 0.0,
+    top_p: float = 1.0,
     top_k: int = 0,
 ) -> Callable[[mx.array], mx.array]:
     """
@@ -37,19 +48,11 @@ def make_sampler(
         Callable[mx.array, mx.array]:
             A sampler which takes log-probabilities and returns tokens.
     """
+    validate_sampling(temp, top_p, top_k)
     if temp == 0:
         return lambda x: mx.argmax(x, axis=-1)
-
-    temp = clamp_temperature(temp)
-
-    def sampler(logprobs: mx.array) -> mx.array:
-        if 0 < top_p < 1.0:
-            logprobs = apply_top_p(logprobs, top_p)
-        if top_k > 0:
-            logprobs = apply_top_k(logprobs, top_k)
-        return categorical_sampling(logprobs, temp)
-
-    return sampler
+    # Use the same filters as seeded generation, drawing from the global RNG.
+    return PositionedTargetSampler(temperature=temp, top_p=top_p, top_k=top_k).__call__
 
 
 def apply_top_k(
@@ -64,7 +67,9 @@ def apply_top_k(
         top_k (int): Top k tokens to sample from.
     """
     vocab_size = logprobs.shape[-1]
-    if not (0 < top_k < vocab_size):
+    if top_k >= vocab_size:
+        return logprobs
+    if top_k <= 0:
         raise ValueError(
             f"`top_k` has to be an integer in the (0, {vocab_size}] interval,"
             f" but is {top_k}."
@@ -146,12 +151,6 @@ class PositionedTargetSampler:
         """
         key = mx.random.key(position_seed(self.seed, position))
         return self(logprobs[0], key=key)[None]
-
-
-@partial(mx.compile, inputs=mx.random.state, outputs=mx.random.state)
-def categorical_sampling(logits: mx.array, temp: float) -> mx.array:
-    """Draw one token per row from temperature-scaled logits."""
-    return mx.random.categorical(logits * (1 / temp))
 
 
 def top_p_sampling(

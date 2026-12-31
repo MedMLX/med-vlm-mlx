@@ -22,6 +22,7 @@ import huggingface_hub
 import mlx.core as mx
 import mlx.nn as nn
 import requests
+from medmlx_core.errors import InvalidInputError
 from medmlx_core.images import exceeds_8_bits
 from mlx.utils import tree_flatten, tree_map
 from PIL import Image, ImageOps
@@ -893,22 +894,17 @@ def load_image(
                     image_source = BytesIO(response.content)
 
             image = Image.open(image_source)
-    except ValueError:
-        raise
-    except (OSError, requests.RequestException) as error:
+        if exceeds_8_bits(image):
+            raise InvalidInputError(
+                "Images must have 8-bit pixels; this one stores more than 8 bits per "
+                f"channel (Pillow mode {image.mode}). Save the image as 8-bit."
+            )
+        image = ImageOps.exif_transpose(image)
+        return image if image.mode == "RGB" else image.convert("RGB")
+    except (OSError, Image.DecompressionBombError, requests.RequestException) as error:
         # Image sources can be inline medical data or URLs with private tokens.
         # Neither the source nor the underlying exception belongs in API logs.
-        raise ValueError(f"Failed to load image ({type(error).__name__})") from None
-
-    if exceeds_8_bits(image):
-        raise ValueError(
-            "Images must have 8-bit pixels; this one stores more than 8 bits per "
-            f"channel (Pillow mode {image.mode}). Save the image as 8-bit."
-        )
-    image = ImageOps.exif_transpose(image)
-    if image.mode == "RGB":
-        return image
-    return image.convert("RGB")
+        raise InvalidInputError(f"Failed to load image ({type(error).__name__})") from None
 
 
 def resize_image(img: Image.Image, max_size: tuple[int, int]) -> Image.Image:
@@ -1307,13 +1303,6 @@ class ThinkingBudgetCriteria:
 
 def should_add_special_tokens(model_type: str, processor: object) -> bool:
     """Return whether tokenization should add markers outside the chat template."""
-    template_owns_markers = {
-        "gemma3",
-        "gemma3n",
-        "gemma4",
-        "gemma4_unified",
-        "laguna",
-    }
-    if model_type not in template_owns_markers:
+    if model_type not in SUPPORTED_MODEL_TYPES:
         return True
     return getattr(processor, "chat_template", None) is None

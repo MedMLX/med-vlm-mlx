@@ -5,7 +5,6 @@ Adapted from HuggingFace Transformers:
 https://github.com/huggingface/transformers/blob/main/src/transformers/models/gemma3/processing_gemma3.py
 """
 
-import re
 from os import PathLike
 from pathlib import Path
 from typing import ClassVar, Protocol, Unpack, cast
@@ -29,7 +28,6 @@ from med_vlm_mlx.contracts import (
     JSONValue,
     ProcessedInputs,
     ProcessorValue,
-    is_int_list,
     is_json_object,
     is_str_list,
     require_processed_inputs,
@@ -94,17 +92,12 @@ class _HasData(Protocol):
     data: object
 
 
-class _ToListable(Protocol):
-    def tolist(self) -> object: ...
-
-
 class Gemma3Processor(ProcessorMixin):
     """Tokenize Gemma3 prompts and preprocess their images (text and images only).
 
     When images are supplied, each image placeholder (the tokenizer's
     ``boi_token``) is expanded to ``boi_token`` + ``image_seq_length`` copies
-    of the image token + ``eoi_token``, surrounded by blank lines. Pan-and-scan
-    crops add their own expanded image sequences. Without images, text is
+    of the image token + ``eoi_token``, surrounded by blank lines. Without images, text is
     tokenized without expanding or validating image placeholders. Video and
     audio are rejected.
     """
@@ -180,16 +173,15 @@ class Gemma3Processor(ProcessorMixin):
                 omitted, each prompt consists of one ``boi_token`` per image.
             videos: Must be ``None``.
             audio: Must be ``None``.
-            **kwargs: Flat options. ``do_convert_rgb`` and the ``pan_and_scan_*``
-                options go to the image processor; ``return_tensors`` is
-                dropped; ``return_mm_token_type_ids`` adds ``token_type_ids``
-                (1 at image tokens, 0 elsewhere); everything else goes to the
-                tokenizer.
+            **kwargs: Pass ``do_convert_rgb`` to the image processor and tokenization
+                options to the tokenizer. Set ``return_mm_token_type_ids`` to include
+                ``token_type_ids`` (1 for image tokens, 0 elsewhere). Pan-and-scan
+                crops are unsupported.
 
         Returns:
             A ``BatchFeature`` with tokenizer outputs (``input_ids``,
             ``attention_mask``, ...) and, with images, ``pixel_values`` from
-            the Transformers image processor (one entry per image or crop).
+            the Transformers image processor (one entry per image).
             Convertible array-like values become MLX arrays; non-array values
             and ragged lists may remain in their original form.
 
@@ -231,20 +223,17 @@ class Gemma3Processor(ProcessorMixin):
 
             # Image-processor options leave ``options``; the rest go to the tokenizer.
             images_kwargs: dict[str, ProcessorValue] = {}
-            for k in list(options.keys()):
-                if k in (
-                    "do_convert_rgb",
-                    "do_pan_and_scan",
-                    "pan_and_scan_min_crop_size",
-                    "pan_and_scan_max_num_crops",
-                    "pan_and_scan_min_ratio_to_activate",
-                ):
-                    images_kwargs[k] = options.pop(k)
+            if options.pop("do_pan_and_scan", False):
+                raise ValueError("Pan-and-scan crops are unsupported")
+            if "do_convert_rgb" in options:
+                images_kwargs["do_convert_rgb"] = options.pop("do_convert_rgb")
 
             image_inputs = require_processed_inputs(
                 cast(
                     _HasData,
-                    cast(_ProcessImages, self.image_processor)(images, **images_kwargs),
+                    cast(_ProcessImages, self.image_processor)(
+                        images, do_pan_and_scan=False, **images_kwargs
+                    ),
                 ).data
             )
 
@@ -260,48 +249,13 @@ class Gemma3Processor(ProcessorMixin):
                     f"({len(batched_images)}) and text ({len(prompts)})."
                 )
 
-            # Replace image tokens by the full expanded sequence
-            num_crops = image_inputs.pop("num_crops", None)
-            if num_crops is not None:
-                if hasattr(num_crops, "tolist"):
-                    num_crops = cast(_ToListable, num_crops).tolist()
-                if not is_int_list(num_crops):
-                    raise TypeError("Gemma num_crops must contain integer crop counts")
-            if num_crops:
-                crop_iter = iter(num_crops)
-                batch_num_crops = [
-                    [next(crop_iter) for _ in imgs] for imgs in batched_images
-                ]
-            else:
-                batch_num_crops = [[0] * len(imgs) for imgs in batched_images]
-
-            for batch_idx, (prompt, imgs, crops) in enumerate(
-                zip(prompts, batched_images, batch_num_crops, strict=True)
-            ):
-                image_indexes = [
-                    m.start() for m in re.finditer(re.escape(self.boi_token), prompt)
-                ]
-
-                if len(imgs) != len(image_indexes):
+            image_inputs.pop("num_crops", None)
+            for prompt, imgs in zip(prompts, batched_images, strict=True):
+                count = prompt.count(self.boi_token)
+                if len(imgs) != count:
                     raise ValueError(
-                        f"Prompt contained {len(image_indexes)} image tokens "
-                        f"but received {len(imgs)} images."
+                        f"Prompt contained {count} image tokens but received {len(imgs)} images."
                     )
-
-                # Insert additional image tokens for Pan-and-Scan crops
-                for num, idx in reversed(list(zip(crops, image_indexes, strict=True))):
-                    if num:
-                        formatted_image_text = (
-                            f"Here is the original image {self.boi_token} "
-                            "and here are some crops to help you see better "
-                            + " ".join([self.boi_token] * num)
-                        )
-                        prompt = (
-                            prompt[:idx]
-                            + formatted_image_text
-                            + prompt[idx + len(self.boi_token) :]
-                        )
-                        prompts[batch_idx] = prompt
 
             # Expand placeholder image tokens to the full image token sequence
             prompts = [

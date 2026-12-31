@@ -10,7 +10,6 @@ if TYPE_CHECKING:
     from med_vlm_mlx.models.protocols import GenerationConfigLike, GenerationModelLike
     from med_vlm_mlx.server.generation import (
         GenerationContext,
-        ResponseGenerator,
         StreamingToken,
     )
     from med_vlm_mlx.vision_cache import VisionFeatureCache
@@ -19,14 +18,13 @@ if TYPE_CHECKING:
 class ModelResources(TypedDict, total=False):
     """Resources owned by one independently unloadable model cache group."""
 
-    cache_key: tuple[str, str, str]
+    cache_key: tuple[str, int]
     model_path: str
     model_kind: str
     model: GenerationModelLike
     processor: ProcessorLike | TokenizerLike
     config: GenerationConfigLike
     vision_cache: VisionFeatureCache
-    response_generator: ResponseGenerator | None
 
 
 type GenerationEvent = GenerationContext | StreamingToken | Exception | None

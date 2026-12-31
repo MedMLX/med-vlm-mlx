@@ -34,7 +34,7 @@ from med_vlm_mlx.server.generation import (
 )
 from med_vlm_mlx.server.model_discovery import MODEL_PATHS_ENV, discover_models
 from med_vlm_mlx.server.openai import register_routes as register_openai_routes
-from med_vlm_mlx.server.runtime import ModelCacheRegistry, metrics_store, runtime
+from med_vlm_mlx.server.runtime import metrics_store, runtime
 from med_vlm_mlx.server.schemas import ChatLogprobContent, ModelsResponse, TopLogprob
 from med_vlm_mlx.server.services import (
     LoadedModel,
@@ -110,23 +110,13 @@ def _model_info(model_id: str, created: int, *, loaded: bool = False) -> ServedM
 
 
 def _served_model_entries() -> list[ServedModel]:
-    created = int(time.time())
-    models: dict[str, ServedModel] = {}
-    for _, cache in _model_cache_registry().items():
-        model_id = cache.get("model_path")
-        if not model_id:
-            continue
-        models[model_id] = _model_info(model_id, created, loaded=True)
-    return list(models.values())
-
-
-def _model_cache_registry() -> ModelCacheRegistry:
-    return runtime.model_cache
+    cache = runtime.model_cache
+    model_id = cache.get("model_path") if cache else None
+    return [_model_info(model_id, int(time.time()), loaded=True)] if model_id else []
 
 
 def _server_runtime_snapshot() -> JSONObject:
-    registry = _model_cache_registry()
-    default_cache = registry.for_kind("text_generation")
+    default_cache: ModelResources = runtime.model_cache or {}
     config = default_cache.get("config")
     text_config = getattr(config, "text_config", None)
     native_context_size = getattr(text_config, "max_position_embeddings", None)
@@ -140,16 +130,15 @@ def _server_runtime_snapshot() -> JSONObject:
         {
             "loaded_model": default_cache.get("model_path", None),
             "loaded_models": {
-                group: {
-                    "model": cache.get("model_path"),
-                    "model_kind": cache.get("model_kind"),
+                "text_generation": {
+                    "model": default_cache.get("model_path"),
+                    "model_kind": "text_generation",
                 }
-                for group, cache in registry.items()
-            },
+            } if default_cache else {},
             "model_kind": default_cache.get("model_kind", "text_generation"),
             "loaded_context_size": native_context_size,
             "request_queue_depth": queue_depth,
-            "preload_failures": dict(runtime.preload_failures),
+            "preload_failures": {},
         },
         strict=True,
     )
@@ -238,31 +227,23 @@ inference_router = APIRouter(
 )
 
 
-def _unload_model_cache_group(cache_group: str, timeout: float | None = None) -> bool:
-    """Drain and drop one worker. Without a timeout its memory is free on return."""
+def unload_model_sync(timeout: float | None = None) -> bool:
+    """Drain admitted requests and release the model before loading another.
+
+    A worker still draining after the shutdown timeout continues in the background.
+    """
     with _MODEL_CACHE_LOCK:
-        registry = _model_cache_registry()
-        cache = registry.for_kind(cache_group)
-        if not cache:
+        cache = runtime.model_cache
+        if cache is None:
             return False
-
-        logger.info(
-            "Unloading %s model: %s",
-            cache_group,
-            cache.get("model_path"),
-        )
-
-        response_generator = cache.get("response_generator")
-        if response_generator is not None:
-            logger.info("Stopping response generator.")
-            response_generator.stop_and_join(timeout)
-            if runtime.response_generator is response_generator:
-                runtime.response_generator = None
-
+        logger.info("Unloading model: %s", cache.get("model_path"))
+        if runtime.response_generator is not None:
+            runtime.response_generator.stop_and_join(timeout)
+            runtime.response_generator = None
         if "vision_cache" in cache:
             cache["vision_cache"].clear()
-
-        registry.pop(cache_group)
+        runtime.model_cache = None
+        del cache
         gc.collect()
         mx.clear_cache()
         return True
@@ -290,15 +271,9 @@ def get_cached_model(
             status_code=400, detail="Only medical text generation is supported"
         )
     with _MODEL_CACHE_LOCK:
-        registry = _model_cache_registry()
-        cached = registry.for_kind("text_generation")
-        cache_key = (
-            model_path,
-            "text_generation",
-            runtime.config.fingerprint(kinds={"text_generation"}),
-        )
+        cached = runtime.model_cache
+        cache_key = (model_path, runtime.config.vision_cache_size)
         if cached and cached.get("cache_key") == cache_key:
-            runtime.response_generator = cached.get("response_generator")
             if (
                 "model" not in cached
                 or "processor" not in cached
@@ -307,7 +282,8 @@ def get_cached_model(
                 raise RuntimeError("Cached medical model resources are incomplete")
             return cached["model"], cached["processor"], cached["config"]
         if cached:
-            _unload_model_cache_group("text_generation")
+            del cached
+            unload_model_sync()
         vision_cache = VisionFeatureCache(max_size=runtime.config.vision_cache_size)
         worker = _create_response_generator(model_path, vision_cache)
         ready = False
@@ -326,25 +302,10 @@ def get_cached_model(
             "config": config,
             "vision_cache": vision_cache,
             "model_kind": "text_generation",
-            "response_generator": worker,
         }
-        registry.set("text_generation", resources)
+        runtime.model_cache = resources
         runtime.response_generator = worker
         return model, processor, config
-
-
-# Synchronous unload function for internal use
-def unload_model_sync(timeout: float | None = None) -> bool:
-    """Finish admitted requests, stop the worker and drop its cache registrations.
-
-    A worker still draining after ``timeout`` seconds continues in the background.
-    """
-    with _MODEL_CACHE_LOCK:
-        unloaded = False
-        for group, _ in list(_model_cache_registry().items()):
-            unloaded = _unload_model_cache_group(group, timeout) or unloaded
-        runtime.response_generator = None
-        return unloaded
 
 
 _protocol_deps = ProtocolServices(
@@ -517,6 +478,9 @@ async def unload_model_endpoint(request: Request):
     Unload the currently loaded model from memory.
     """
     _require_management_api_key(request)
+    media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if media_type != "application/json":
+        raise HTTPException(415, "Unloading requires application/json")
     unloaded_info, unloaded = await asyncio.to_thread(_unload_with_snapshot)
     if not unloaded:
         return {"status": "no_model_loaded", "message": "No model is currently loaded"}

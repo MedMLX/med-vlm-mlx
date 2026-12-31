@@ -25,7 +25,6 @@ from med_vlm_mlx.generate.common import (
     DEFAULT_TOP_K,
     DEFAULT_TOP_P,
     chunked_prefill_enabled,
-    default_prefill_step_size_for_offload,
     generation_stream,
     plan_prefill_chunks,
 )
@@ -35,8 +34,8 @@ from med_vlm_mlx.models.protocols import (
 )
 from med_vlm_mlx.sample_utils import (
     PositionedTargetSampler,
-    clamp_temperature,
     make_sampler,
+    validate_sampling,
 )
 from med_vlm_mlx.utils import (
     ThinkingBudgetCriteria,
@@ -147,9 +146,9 @@ def generate_step(
 
     language_model = model.language_model
 
-    temperature = clamp_temperature(temperature)
     if sampler is None:
         if seed is not None and temperature > 0:
+            validate_sampling(temperature, top_p, top_k)
             sampler = PositionedTargetSampler(
                 temperature=temperature,
                 top_p=top_p,
@@ -185,18 +184,12 @@ def generate_step(
         }
 
         with mx.stream(generation_stream()):
-            if "decoder_input_ids" in step_kwargs:
-                outputs = language_model(
-                    cache=prompt_cache,
-                    **step_kwargs,
-                )
-            else:
-                outputs = language_model(
-                    y,
-                    inputs_embeds=inputs_embeds,
-                    cache=prompt_cache,
-                    **step_kwargs,
-                )
+            outputs = language_model(
+                y,
+                inputs_embeds=inputs_embeds,
+                cache=prompt_cache,
+                **step_kwargs,
+            )
 
             logits = outputs.logits[:, -1, :]
 
@@ -260,16 +253,12 @@ def generate_step(
             # metadata, preserving the existing caller-supplied mask interface.
             kwargs.pop("prompt_key_validity", None)
             kwargs.pop("prompt_image_blocks", None)
-        policy_kwargs = kwargs
-        prefill_step_size = default_prefill_step_size_for_offload(
-            model, prefill_step_size, DEFAULT_PREFILL_STEP_SIZE
-        )
         if prefill_step_size is not None and not chunked_prefill_enabled(
             model,
             input_ids=input_ids,
             inputs_embeds=inputs_embeds,
             prompt_cache=prompt_cache,
-            prefill_kwargs=policy_kwargs,
+            prefill_kwargs=kwargs,
         ):
             prefill_step_size = None
         # Chunk whenever there is more than one prompt token left to process.
@@ -295,6 +284,11 @@ def generate_step(
                         **kwargs,
                         "logits_to_keep": 1,
                     }
+                    # Per-layer embeddings cover the same uncached suffix as input_ids.
+                    per_layer_inputs = kwargs.get("per_layer_inputs")
+                    if isinstance(per_layer_inputs, mx.array):
+                        chunk_kwargs["per_layer_inputs"] = per_layer_inputs[:, :n_to_process]
+                        kwargs["per_layer_inputs"] = per_layer_inputs[:, n_to_process:]
                     chunk_output = language_model(
                         inputs=input_ids[:, :n_to_process],
                         inputs_embeds=inputs_embeds[:, :n_to_process],

@@ -185,9 +185,8 @@ class Model(nn.Module):
 
     def encode_images(self, pixel_values: mx.array, *, dtype: mx.Dtype) -> mx.array:
         """Evaluate projected image tokens using the uncached embedding dtype."""
-        hidden_state, _, _ = self.vision_tower(
+        hidden_state = self.vision_tower(
             mx.transpose(pixel_values, (0, 2, 3, 1)).astype(dtype),
-            output_hidden_states=True,
         )
         features = self.multi_modal_projector(hidden_state)
         evaluate(features)

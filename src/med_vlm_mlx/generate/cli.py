@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import sys
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import mlx.core as mx
+from jinja2 import TemplateError
 from medmlx_core.runtime import apply_default_cache_limit
 from medmlx_core.typing import MlxRuntime
 from pydantic import TypeAdapter
@@ -19,7 +19,11 @@ from med_vlm_mlx.generate.dispatch import generate
 from med_vlm_mlx.generate.types import GenerateTextKwargs, ProcessorLike
 from med_vlm_mlx.models.protocols import require_generation_model
 from med_vlm_mlx.prompt_utils import apply_chat_template
+from med_vlm_mlx.sample_utils import validate_sampling
 from med_vlm_mlx.utils import load
+
+if TYPE_CHECKING:
+    from med_vlm_mlx.session import Session
 
 DEFAULT_MODEL_PATH = "mlx-community/medgemma-1.5-4b-it-4bit"
 DEFAULT_SEED = 0
@@ -75,13 +79,66 @@ def parse_arguments(argv: list[str] | None = None) -> GenerationCLIArguments:
     parser.add_argument("--prefill-step-size", type=positive_int)
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv, namespace=GenerationCLIArguments())
-    if not math.isfinite(args.temperature) or args.temperature < 0:
-        parser.error("--temperature must be nonnegative and finite")
-    if not 0 < args.top_p <= 1:
-        parser.error("--top-p must be in (0, 1]")
-    if args.top_k < 0:
-        parser.error("--top-k must be nonnegative")
+    try:
+        validate_sampling(args.temperature, args.top_p, args.top_k)
+    except ValueError as error:
+        parser.error(str(error))
     return args
+
+
+def run_chat_jsonl(session: Session, args: GenerationCLIArguments) -> None:
+    """Write one result or input error per nonempty line, keeping the session open."""
+    packets = TypeAdapter(JSONObject)
+    objects = TypeAdapter(list[JSONObject])
+    strings = TypeAdapter(list[str])
+    tokens = TypeAdapter(int)
+    choice = TypeAdapter(str)
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        try:
+            packet = packets.validate_json(line)
+            messages = objects.validate_python(packet.get("messages"))
+            if not messages:
+                raise ValueError("messages must include a conversation")
+            raw_tools = packet.get("tools")
+            tools = (
+                objects.validate_python(raw_tools)
+                if raw_tools is not None
+                else None
+            )
+            raw_image = packet.get("image")
+            if raw_image is None:
+                line_images: list[ImageSource] | None = (
+                    list[ImageSource](args.image) if args.image else None
+                )
+            elif isinstance(raw_image, str):
+                line_images = [raw_image]
+            else:
+                line_images = list[ImageSource](strings.validate_python(raw_image))
+            raw_max_tokens = packet.get("max_tokens", args.max_tokens)
+            turn_max_tokens = tokens.validate_python(
+                raw_max_tokens, strict=True
+            )
+            result = session.chat(
+                messages,
+                tools=tools,
+                tool_choice=choice.validate_python(
+                    packet.get("tool_choice", "auto")
+                ),
+                image=line_images,
+                max_tokens=turn_max_tokens,
+                temperature=args.temperature,
+                top_p=args.top_p,
+                top_k=args.top_k,
+                prefill_step_size=args.prefill_step_size,
+            )
+            if result.finish_reason == "length":
+                raise ValueError("Answer truncated at max_tokens")
+            response = json.dumps(result.message, allow_nan=False)
+        except (ValueError, TypeError, OSError, TemplateError) as error:
+            response = json.dumps({"error": str(error)})
+        print(response, flush=True)
 
 
 def main() -> None:
@@ -102,49 +159,8 @@ def main() -> None:
     if args.chat_jsonl:
         from med_vlm_mlx.session import Session
 
-        objects = TypeAdapter(list[JSONObject])
-        strings = TypeAdapter(list[str])
-        session = Session.from_loaded(model, processor)
-        try:
-            for line in sys.stdin:
-                if not line.strip():
-                    continue
-                packet = TypeAdapter(JSONObject).validate_json(line)
-                raw_tools = packet.get("tools")
-                tools = (
-                    objects.validate_python(raw_tools)
-                    if raw_tools is not None
-                    else None
-                )
-                raw_image = packet.get("image")
-                if raw_image is None:
-                    line_images: list[ImageSource] | None = (
-                        list[ImageSource](args.image) if args.image else None
-                    )
-                elif isinstance(raw_image, str):
-                    line_images = [raw_image]
-                else:
-                    line_images = list[ImageSource](strings.validate_python(raw_image))
-                raw_max_tokens = packet.get("max_tokens", args.max_tokens)
-                turn_max_tokens = TypeAdapter(int).validate_python(
-                    raw_max_tokens, strict=True
-                )
-                result = session.chat(
-                    objects.validate_python(packet["messages"]),
-                    tools=tools,
-                    tool_choice=TypeAdapter(str).validate_python(
-                        packet.get("tool_choice", "auto")
-                    ),
-                    image=line_images,
-                    max_tokens=turn_max_tokens,
-                    temperature=args.temperature,
-                    top_p=args.top_p,
-                    top_k=args.top_k,
-                    prefill_step_size=args.prefill_step_size,
-                )
-                print(json.dumps(result.message, allow_nan=False), flush=True)
-        finally:
-            session.close()
+        with Session.from_loaded(model, processor) as session:
+            run_chat_jsonl(session, args)
         return
     messages: list[JSONObject] = []
     if args.system:
@@ -174,5 +190,7 @@ def main() -> None:
         verbose=args.verbose,
         **options,
     )
+    if result.finish_reason == "length":
+        print("Warning: answer truncated at --max-tokens", file=sys.stderr)
     if not args.verbose:
         print(result.text)

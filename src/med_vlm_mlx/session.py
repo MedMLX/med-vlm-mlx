@@ -214,7 +214,7 @@ class Session:
             messages: The conversation so far as ``{"role", "content"}`` objects.
             tools: Function schemas the model may call (MedGemma 2 only).
             tool_choice: ``"auto"``, ``"required"`` (exactly one call) or ``"none"``.
-            image: One image or several, attached to the last user message.
+            image: Images in marker order, or before the first user prompt if unmarked.
             max_tokens: Longest reply in tokens.
             temperature: Sampling temperature; 0 picks the most likely token.
             top_p: Keep the smallest token set whose probability reaches this value; 1 keeps all.

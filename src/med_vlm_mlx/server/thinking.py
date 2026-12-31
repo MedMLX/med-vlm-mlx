@@ -10,9 +10,6 @@ from med_vlm_mlx.contracts import is_json_object
 
 logger = logging.getLogger("med_vlm_mlx.server")
 
-_CONTENT_MARKERS = ("<|START_TEXT|>", "<|END_TEXT|>")
-
-
 class ResponseParseEvent(TypedDict, total=False):
     """Fields consumed from Transformers' response-template stream events."""
 
@@ -41,12 +38,6 @@ class _ResponseTextParser(Protocol):
     def parse_response(self, text: str, *, prefix: str) -> object: ...
 
 
-def _strip_content_markers(text: str) -> str:
-    for marker in _CONTENT_MARKERS:
-        text = text.replace(marker, "")
-    return text
-
-
 @dataclass
 class ThinkingStreamDelta:
     """One stream step's reasoning and content, plus the closing marker flag."""
@@ -67,7 +58,6 @@ class ThinkingStreamState:
     _DEFAULT_OPEN_CLOSE_MARKERS = (
         ("<|channel>thought", "<channel|>"),
         ("<think>", "</think>"),
-        ("<|START_THINKING|>", "<|END_THINKING|>"),
     )
 
     def __init__(
@@ -131,22 +121,19 @@ class ThinkingStreamState:
                     if not self.buffer:
                         break
                     self.strip_leading_newlines = False
-                emit, self.buffer = self._split_partial(self.buffer, _CONTENT_MARKERS)
-                emit = _strip_content_markers(emit)
-                if emit:
-                    content.append(emit)
+                content.append(self.buffer)
+                self.buffer = ""
                 break
 
             idx, marker = self._find_first(self.buffer, self.open_markers)
             if idx < 0:
                 emit, self.buffer = self._split_partial(self.buffer, self.open_markers)
-                emit = _strip_content_markers(emit)
                 if emit:
                     content.append(emit)
                 break
 
             if idx:
-                emit = _strip_content_markers(self.buffer[:idx])
+                emit = self.buffer[:idx]
                 if emit:
                     content.append(emit)
 
@@ -158,7 +145,7 @@ class ThinkingStreamState:
             if self.in_thinking:
                 reasoning.append(self._strip_open_marker(held))
             else:
-                content.append(_strip_content_markers(held))
+                content.append(held)
 
         return ThinkingStreamDelta(
             reasoning="".join(reasoning) or None,
@@ -392,22 +379,20 @@ def split_thinking(
         end = text.find(end_marker, start if start >= 0 else 0)
         if start >= 0 and start < end:
             reasoning = text[start + len(start_marker) : end].strip()
-            content = _strip_content_markers(
-                text[:start] + text[end + len(end_marker) :]
-            ).strip()
+            content = (text[:start] + text[end + len(end_marker) :]).strip()
             return reasoning or None, content
 
         if end_marker in text:
             reasoning, content = text.split(end_marker, 1)
             reasoning = _clean_reasoning(reasoning, start_marker)
-            return reasoning or None, _strip_content_markers(content).strip()
+            return reasoning or None, content.strip()
 
         if start_marker in text:
             reasoning = _clean_reasoning(text, start_marker)
             return reasoning or None, ""
 
     if starts_in_thinking:
-        reasoning = _strip_content_markers(text).strip()
+        reasoning = text.strip()
         return reasoning or None, ""
 
-    return None, _strip_content_markers(text).strip()
+    return None, text.strip()

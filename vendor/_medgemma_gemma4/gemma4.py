@@ -126,7 +126,6 @@ class Model(nn.Module):
         self,
         input_ids: mx.array | None = None,
         pixel_values: mx.array | list[mx.array] | None = None,
-        image_position_ids: mx.array | list[mx.array] | None = None,
         **kwargs: object,
     ) -> InputEmbeddingsFeatures:
         if input_ids is None:
@@ -144,39 +143,37 @@ class Model(nn.Module):
                 per_layer_inputs_tokens
             )
 
-        if pixel_values is not None:
+        raw_cached = kwargs.get("cached_image_features")
+        if raw_cached is not None:
+            if not isinstance(raw_cached, (mx.array, Sequence)):
+                raise TypeError("Expected encoded Gemma 4 image features")
+            features = _materialize_cached_features(
+                cast(VisionFeatures, raw_cached), inputs_embeds.dtype
+            )
+        elif pixel_values is not None:
             raw_cache = kwargs.get("vision_cache")
             vision_cache = (
                 raw_cache if isinstance(raw_cache, VisionFeatureCache) else None
             )
-            raw_cached = kwargs.get("cached_image_features")
-            cached: VisionFeatures | None = (
-                cast(VisionFeatures, raw_cached)
-                if isinstance(raw_cached, (mx.array, Sequence))
-                else None
-            )
+            cached: VisionFeatures | None = None
             cache_key: tuple[object, ...] | None = None
-            if cached is None and vision_cache is not None:
-                cache_source = (
-                    (pixel_values, image_position_ids)
-                    if image_position_ids is not None
-                    else pixel_values
-                )
+            if vision_cache is not None:
                 cache_key = vision_cache.cache_key(
-                    cache_source,
+                    pixel_values,
                     namespace=self._vision_namespace(inputs_embeds.dtype),
                 )
                 cached = vision_cache.get_key(cache_key)
             if cached is not None:
                 features = _materialize_cached_features(cached, inputs_embeds.dtype)
             else:
-                features = self.embed_vision(
-                    self.vision_tower(pixel_values, image_position_ids)
-                ).astype(inputs_embeds.dtype)
+                features = self.encode_image(pixel_values).astype(inputs_embeds.dtype)
                 if vision_cache is not None and cache_key is not None:
                     evaluate(features)
                     vision_cache.put_key(cache_key, features)
 
+        else:
+            features = None
+        if features is not None:
             inputs_embeds = _masked_scatter_tokens(
                 inputs_embeds, input_ids == self.config.image_token_id, features
             )
@@ -185,14 +182,9 @@ class Model(nn.Module):
             inputs_embeds=inputs_embeds, per_layer_inputs=per_layer_inputs
         )
 
-    def encode_image(
-        self,
-        pixel_values: mx.array | list[mx.array],
-        image_position_ids: mx.array | list[mx.array] | None = None,
-    ) -> mx.array:
-        """Encode pixel_values through vision_tower + embed_vision."""
-        image_features = self.vision_tower(pixel_values, image_position_ids)
-        return self.embed_vision(image_features)
+    def encode_image(self, pixel_values: mx.array | list[mx.array]) -> mx.array:
+        """Project image patches into the decoder's embedding space."""
+        return self.embed_vision(self.vision_tower(pixel_values))
 
     def __call__(
         self,
@@ -206,7 +198,6 @@ class Model(nn.Module):
             | None
         ) = None,
         *,
-        image_position_ids: mx.array | list[mx.array] | None = None,
         mm_token_type_ids: mx.array | None = None,
         token_type_ids: mx.array | None = None,
         logits_to_keep: int | None = None,
@@ -215,7 +206,6 @@ class Model(nn.Module):
         input_embeddings_features = self.get_input_embeddings(
             input_ids=input_ids,
             pixel_values=pixel_values,
-            image_position_ids=image_position_ids,
             **kwargs,
         )
 

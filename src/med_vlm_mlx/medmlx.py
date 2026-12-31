@@ -7,7 +7,6 @@ without importing MLX or Transformers.
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Self, cast
@@ -105,7 +104,7 @@ def estimate_peak_bytes(
     images: Sequence[EstimateImage],
     device: Mapping[str, object],
 ) -> int | None:
-    """Estimate peak MLX memory in bytes from the local checkpoint config.json."""
+    """Estimate peak MLX memory from the model variant and local weight sizes."""
     del images, device
     weights_path = arguments.get("weights_path")
     if not isinstance(weights_path, str | Path) or not str(weights_path).strip():
@@ -132,7 +131,13 @@ def estimate_peak_bytes(
             variant = "gemma3-4b"
         case _:
             return None
-    return round(_VARIANT_PEAK_GB[variant] * 1_000_000_000)
+    # The measured peaks use 4-bit weights. Reserve additional working space
+    # when the local checkpoint uses a larger representation.
+    try:
+        weights = sum(p.stat().st_size for p in config_path.parent.glob("*.safetensors"))
+    except OSError:
+        return None
+    return max(round(_VARIANT_PEAK_GB[variant] * 1_000_000_000), weights + weights // 5)
 
 
 def _expected_architecture(model: str) -> str:
@@ -306,6 +311,8 @@ def _execute_report(
                 prefill_step_size=64,
                 reuse_cache=reuse_cache,
             )
+    except InvalidInputError:
+        raise
     except (ValueError, RuntimeError, TypeError) as error:
         raise ModelExecutionError(f"MedGemma generation failed: {error}") from error
     if not result.text.strip():
@@ -315,6 +322,7 @@ def _execute_report(
         "model_dir": str(checkpoint),
         "image_path": str(image),
         "text": result.text,
+        "finish_reason": result.finish_reason,
         "prompt_tokens": result.prompt_tokens,
         "cached_tokens": result.cached_tokens,
         "generation_tokens": result.generation_tokens,
@@ -490,7 +498,6 @@ def run(
         checkpoint,
         reuse_cache=reuse_cache,
     )
-    os.environ.setdefault("HF_HUB_OFFLINE", "1")
     with load_model(model=model, weights_path=checkpoint, reuse_cache=reuse_cache) as loaded:
         return loaded.run(
             image_path=image,

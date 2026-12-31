@@ -7,8 +7,11 @@ import subprocess
 import sys
 from collections.abc import Callable
 from contextlib import ExitStack
+from io import StringIO
 from pathlib import Path
 from secrets import token_hex
+from types import SimpleNamespace
+from typing import cast
 
 import mlx.core as mx
 import pytest
@@ -17,8 +20,10 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from pydantic import TypeAdapter
 
-from med_vlm_mlx import chat, load
+from med_vlm_mlx import Session, chat, load
+from med_vlm_mlx.__main__ import main
 from med_vlm_mlx.contracts import JSONObject
+from med_vlm_mlx.generate.cli import parse_arguments, run_chat_jsonl
 from med_vlm_mlx.models.gemma4 import TextConfig
 from med_vlm_mlx.prompt_utils import apply_chat_template, get_message_json
 from med_vlm_mlx.server.app import app
@@ -81,6 +86,58 @@ def test_ordered_image_parts_reach_the_gemma4_template() -> None:
     assert apply_chat_template(
         object(), {"model_type": "gemma4"}, message, num_images=1, return_messages=True
     ) == [expected]
+
+
+@pytest.mark.parametrize("model_type", ["gemma3", "gemma4"])
+def test_unmarked_image_stays_before_the_first_question(model_type: str) -> None:
+    messages: list[JSONObject] = [
+        {"role": "system", "content": "Answer."},
+        {"role": "user", "content": "First?"},
+        {"role": "assistant", "content": "Yes."},
+        {"role": "user", "content": "Second?"},
+    ]
+    formatted = apply_chat_template(
+        object(), {"model_type": model_type}, messages, num_images=1, return_messages=True
+    )
+    expected = (
+        "<start_of_image>First?" if model_type == "gemma3"
+        else [{"type": "image"}, {"type": "text", "text": "First?"}]
+    )
+    assert formatted == [messages[0], {"role": "user", "content": expected}, *messages[2:]]
+
+
+def test_missing_template_is_an_input_error() -> None:
+    with pytest.raises(ValueError, match="chat template"):
+        apply_chat_template(object(), {"model_type": "gemma3"}, "Describe.")
+
+
+def test_unknown_cli_command_prints_usage(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["med-vlm-mlx", "unknown"])
+    with pytest.raises(SystemExit) as caught:
+        main()
+    assert caught.value.code == 2
+    assert "generate, convert, server" in capsys.readouterr().err
+
+
+def test_jsonl_continues_after_invalid_and_truncated_turns(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    message = {"role": "assistant", "content": "Complete"}
+    replies = iter(["length", "stop"])
+
+    def respond(_messages: list[JSONObject], **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(finish_reason=next(replies), message=message)
+
+    session = cast(Session, SimpleNamespace(chat=respond))
+    packet = json.dumps({"messages": [{"role": "user", "content": "Hello"}]})
+    monkeypatch.setattr(sys, "stdin", StringIO(f"bad json\n{packet}\n{packet}\n"))
+    run_chat_jsonl(session, parse_arguments(["--chat-jsonl"]))
+    bad, short, good = map(json.loads, capsys.readouterr().out.splitlines())
+    assert bad["error"]
+    assert "truncated" in short["error"]
+    assert good == message
 
 
 def test_only_complete_declared_calls_can_be_replayed() -> None:

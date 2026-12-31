@@ -6,6 +6,7 @@ import importlib
 import json
 import threading
 import time
+import weakref
 from collections.abc import Generator, Iterator, Sequence
 from itertools import product
 from pathlib import Path
@@ -18,6 +19,7 @@ from _medgemma_gemma4.config import ModelConfig, TextConfig, VisionConfig
 from _medgemma_gemma4.gemma4 import Model as Gemma4Model
 from _medgemma_gemma4.structured import build_json_schema_logits_processor
 from _medgemma_gemma4.tool_parser import parse_tool_call
+from fastapi import Request
 from fastapi.testclient import TestClient
 from transformers import PreTrainedTokenizerFast
 
@@ -29,6 +31,7 @@ from med_vlm_mlx.contracts import (
     ModelArgument,
     array_int_list,
     evaluate,
+    is_cache_entry_list,
 )
 from med_vlm_mlx.generate.ar import generate_step
 from med_vlm_mlx.generate.common import GenerationResult
@@ -102,8 +105,43 @@ def _tiny_gemma4_model() -> Gemma4Model:
     )
 
 
+def test_gemma4_image_visibility_across_the_sliding_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = _tiny_gemma4_model().language_model
+    model.config.use_bidirectional_attention = "vision"
+    ids = mx.array([[2, 3, 4, 5, 6, 7, 8, 9]])
+    types = mx.array([[0, 1, 1, 1, 1, 1, 0, 1]])
+    actual = model(ids, mm_token_type_ids=types).logits
+    # Transformers allows future keys of the same image only in local layers.
+    q = mx.arange(ids.shape[1])[:, None]
+    k = q.T
+    same_image = (q >= 1) & (q <= 5) & (k >= 1) & (k <= 5)
+    sliding = (k > q - 4) & ((k <= q) | same_image)
+
+    def reference_masks(*_args: object) -> list[mx.array]:
+        return [sliding[None, None], (k <= q)[None, None]]
+
+    monkeypatch.setattr(model.model, "_make_masks", reference_masks)
+    expected = model(ids).logits
+    assert mx.allclose(actual, expected, atol=1e-5).item()
+
+
+def test_gemma4_reused_prefix_keeps_suffix_embeddings_aligned() -> None:
+    model = _tiny_gemma4_model()
+    ids = mx.array([[1, 3, 2, 5, 6, 7, 8, 9, 10]])
+    logits = model.language_model(ids).logits[0, -1]
+    expected = logits - mx.logsumexp(logits)
+    cache = model.make_cache()
+    model.language_model(ids[:, :3], cache=cache)
+    assert is_cache_entry_list(cache)
+    _, actual = next(generate_step(
+        ids[:, 3:], require_generation_model(model), None, None,
+        prompt_cache=cache, prefill_step_size=2, max_tokens=1,
+    ))
+    assert actual is not None and mx.allclose(actual, expected, atol=1e-5).item()
+
+
 def test_vision_feature_cache_key_lookup_and_gemma4_invalidation() -> None:
-    """Gemma 4 vision cache separates grid keys, invalidates cleanly, and accepts sequences."""
+    """Gemma 4 vision cache separates images, invalidates cleanly, and accepts sequences."""
     model = _tiny_gemma4_model()
     cache = VisionFeatureCache()
 
@@ -115,39 +153,24 @@ def test_vision_feature_cache_key_lookup_and_gemma4_invalidation() -> None:
     assert cache.get_key(direct_key) is probe
     assert cache.get(px, namespace="direct") is probe
 
-    # Precomputed grid patches: [B, N, P] with matching [B, N, 2] coordinates.
-    patch_dim = 3 * model.config.vision_config.patch_size**2
-    grid_px = mx.ones((1, 4, patch_dim), dtype=mx.float32)
-    pos_a = mx.array([[[0, 0], [1, 0], [0, 1], [1, 1]]], dtype=mx.int32)
-    pos_b = mx.array([[[0, 0], [0, 1], [1, 0], [1, 1]]], dtype=mx.int32)
     ids = mx.array([[1, 28, 30, 30, 30, 30, 29, 2]], dtype=mx.int32)
-
-    emb_a1 = model.get_input_embeddings(
-        ids, grid_px, image_position_ids=pos_a, vision_cache=cache
-    )
-    assert len(cache) == 2
-    emb_a2 = model.get_input_embeddings(
-        ids, grid_px, image_position_ids=pos_a, vision_cache=cache
-    )
+    emb_a1 = model.get_input_embeddings(ids, px, vision_cache=cache)
+    emb_a2 = model.get_input_embeddings(ids, px, vision_cache=cache)
     assert len(cache) == 2
     assert mx.allclose(emb_a1.inputs_embeds, emb_a2.inputs_embeds).item()
 
-    emb_b = model.get_input_embeddings(
-        ids, grid_px, image_position_ids=pos_b, vision_cache=cache
-    )
+    other = mx.zeros_like(px)
+    emb_b = model.get_input_embeddings(ids, other, vision_cache=cache)
     assert len(cache) == 3
 
-    # Replacing weights or calling invalidate_vision_cache must force a fresh key.
     model.invalidate_vision_cache()
-    model.get_input_embeddings(ids, grid_px, image_position_ids=pos_a, vision_cache=cache)
+    model.get_input_embeddings(ids, px, vision_cache=cache)
     assert len(cache) == 4
-
     model.update(model.parameters())
-    model.get_input_embeddings(ids, grid_px, image_position_ids=pos_a, vision_cache=cache)
+    model.get_input_embeddings(ids, px, vision_cache=cache)
     assert len(cache) == 5
 
-    # Pre-encoded features passed as a sequence align with the uncached path.
-    encoded = model.encode_image(grid_px, pos_b)
+    encoded = model.encode_image(other)
     from_sequence = model.get_input_embeddings(ids, cached_image_features=[encoded])
     assert mx.allclose(from_sequence.inputs_embeds, emb_b.inputs_embeds).item()
 
@@ -401,8 +424,11 @@ class _FakeHttpTokenizer:
         self.eos_token_ids: list[int] = [2]
         self.stopping_criteria = StoppingCriteria([2], self)
         self.thinking_budget_criteria: ThinkingBudgetCriteria | None = None
-        self.chat_template: str | None = None
+        self.chat_template = "test"
         self.detokenizer = NaiveStreamingDetokenizer(self)
+
+    def apply_chat_template(self, messages: Sequence[JSONObject], **kwargs: object) -> str:
+        return str(messages[-1]["content"])
 
     def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
         del add_special_tokens
@@ -415,6 +441,7 @@ class _FakeHttpTokenizer:
 
 class _FakeHttpProcessor:
     def __init__(self) -> None:
+        self.chat_template = "test"
         self.tokenizer = _FakeHttpTokenizer()
         self.detokenizer = self.tokenizer.detokenizer
 
@@ -427,6 +454,30 @@ class _FakeHttpProcessor:
     ) -> str:
         del tokenize, add_generation_prompt, kwargs
         return f"User: {messages[-1].get('content', '')}\nAssistant:"
+
+
+def test_switch_releases_the_previous_model_before_loading(monkeypatch: pytest.MonkeyPatch) -> None:
+    refs: list[weakref.ReferenceType[_FakeHttpModel]] = []
+
+    class Worker:
+        def __init__(self, path: str, vision_cache: VisionFeatureCache) -> None:
+            self.model = _FakeHttpModel()
+
+        def wait_until_ready(self) -> tuple[_FakeHttpModel, _FakeHttpProcessor, object]:
+            assert all(ref() is None for ref in refs)
+            refs.append(weakref.ref(self.model))
+            return self.model, _FakeHttpProcessor(), self.model.config
+
+        def stop_and_join(self, timeout: float | None = None) -> bool:
+            return True
+
+    monkeypatch.setattr(_SERVER_APP_MOD, "_create_response_generator", Worker)
+    try:
+        get_cached_model("first")
+        get_cached_model("second")
+        assert len(refs) == 2
+    finally:
+        unload_model_sync()
 
 
 def test_get_cached_model_serializes_concurrent_loads(
@@ -549,6 +600,8 @@ def test_chat_completions_thinking_tag_usage_stream_cleanup_and_unload(
             ),
         ],
     ]
+    acknowledged = Event()
+
     class _CloseableTokens:
         def __init__(self, items: list[StreamingToken]) -> None:
             self._items = iter(items)
@@ -571,9 +624,15 @@ def test_chat_completions_thinking_tag_usage_stream_cleanup_and_unload(
             prompt: str,
             images: object = None,
             args: GenerationArguments | None = None,
+            cancelled: Event | None = None,
         ) -> tuple[GenerationContext, _CloseableTokens]:
             del prompt, images, args
-            batch = emitted_sets.pop(0)
+            if emitted_sets:
+                batch = emitted_sets.pop(0)
+            else:
+                assert cancelled is not None and cancelled.wait(timeout=2)
+                acknowledged.set()
+                batch = []
             return GenerationContext(uid=1, prompt_tokens=5), _CloseableTokens(batch)
 
     runtime.response_generator = cast(ResponseGenerator, _StubResponseGen(fake_model))
@@ -614,6 +673,15 @@ def test_chat_completions_thinking_tag_usage_stream_cleanup_and_unload(
             clamp_resp = client.post("/chat/completions", json=payload)
             assert clamp_resp.status_code == 200
             assert clamp_resp.json()["usage"]["completion_tokens"] == 0
+
+            async def disconnected(_request: Request) -> bool:
+                return True
+
+            with monkeypatch.context() as patch:
+                patch.setattr(Request, "is_disconnected", disconnected)
+                dropped = client.post("/chat/completions", json=payload)
+                assert dropped.status_code == 499
+                assert acknowledged.wait(timeout=2)
 
             # A worker unloaded or replaced after the model lookup is reported.
             replacement = _StubResponseGen(
@@ -699,6 +767,11 @@ def test_response_generator_gemma4_cancellation_stop_and_none_token(
     worker = ResponseGenerator("dummy")
     try:
         worker.wait_until_ready(timeout=2.0)
+        cancelled = Event()
+        cancelled.set()
+        _, skipped = worker.generate("{", cancelled=cancelled)
+        assert list(skipped) == []
+        assert not first_started.is_set()
         _ctx1, iter1 = worker.generate("{", args=GenerationArguments(max_tokens=4))
         assert first_started.wait(timeout=2.0)
         # Cancel request 1 while enqueuing request 2 so request 2 must remain uncancelled.

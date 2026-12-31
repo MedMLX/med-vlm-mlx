@@ -91,12 +91,17 @@ Session.chat(
 
 Run one chat or tool-calling turn, reusing prefix KV and image caches.
 
+For reproducible comparisons, set `reuse_cache=False` and keep `prefill_step_size` fixed.
+Reusing a prefix changes how tokens are grouped during prefill. With quantized weights,
+small rounding differences can change which token wins a close decision even at
+`temperature=0`.
+
 **Arguments**
 
 - `messages`: The conversation so far as `{"role", "content"}` objects.
 - `tools`: Function schemas the model may call (MedGemma 2 only).
 - `tool_choice`: `"auto"`, `"required"` (exactly one call) or `"none"`.
-- `image`: One image or several, attached to the last user message.
+- `image`: Images in marker order, or before the first user prompt if unmarked.
 - `max_tokens`: Longest reply in tokens.
 - `temperature`: Sampling temperature; 0 picks the most likely token.
 - `top_p`: Keep the smallest token set whose probability reaches this value; 1 keeps all.
@@ -240,7 +245,7 @@ apply_chat_template(
 
 Render medical messages with native Gemma image tokens.
 
-Explicit image markers consume side-channel images on their original turn; remaining images attach to the last user turn. Gemma 4 also accepts tool turns.
+When no message contains an image marker, images precede the first user prompt. To choose another order or attach an image to a later turn, include a `{"type": "image"}` part for each image and supply the images in that order. Gemma 4 also accepts tool turns. Rendering requires a chat template.
 
 ## Convert and run
 
@@ -268,19 +273,19 @@ Loads `hf_path` lazily without running checkpoint code, optionally casts floatin
 **Arguments**
 
 - `hf_path`: Local model directory or Hugging Face model ID.
-- `mlx_path`: Output directory.
+- `mlx_path`: Output directory separate from the source tree.
 - `quantize`: Quantize the weights; mutually exclusive with `dequantize`.
 - `q_group_size`: Quantization group size; `None` selects the default for `q_mode`.
 - `q_bits`: Bits per weight; `None` selects the default for `q_mode`.
 - `q_mode`: MLX quantization mode (`affine`, `mxfp4`, `nvfp4` or `mxfp8` on the command line).
 - `dtype`: Cast floating parameters to this dtype; defaults to the checkpoint's declared dtype.
 - `revision`: Hub revision when `hf_path` is a Hub ID.
-- `dequantize`: Dequantize supported MLX quantized layers. The saved configuration retains its original quantization metadata.
+- `dequantize`: Restore floating-point weights and remove quantization metadata from the saved configuration.
 - `quant_predicate`: Name of a mixed-bit recipe such as `mixed_4_6`.
 
 **Raises**
 
-- `ValueError`: If both `quantize` and `dequantize` are set, the model type is unsupported, or the recipe is invalid.
+- `ValueError`: If the source and output trees overlap, both `quantize` and `dequantize` are set, the model type is unsupported, or the recipe is invalid.
 
 ### `run`
 
@@ -300,7 +305,7 @@ run(
 
 Generate a JSON report from one local PNG or JPEG using a local MedGemma checkpoint.
 
-Decoding is greedy (temperature 0) with a 64-token prefill chunk on Metal. Weights stay local and offline; download them ahead of time and pass their folder as `weights_path`.
+Decoding is greedy (temperature 0) with a 64-token prefill chunk on Metal. Download the weights ahead of time and pass their folder as `weights_path`. Check `finish_reason` in the result details or `report.json` before using the text. A value of `"length"` means the report reached the token limit and may be incomplete.
 
 **Arguments**
 
