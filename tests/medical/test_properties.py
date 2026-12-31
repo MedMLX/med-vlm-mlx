@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import cast
 
 import mlx.core as mx
@@ -156,6 +157,17 @@ def test_load_image_rejects_pixels_wider_than_8_bits(mode: str) -> None:
     image = Image.fromarray(ramp.astype(np.uint16)).convert(mode)
     with pytest.raises(ValueError, match="8-bit"):
         load_image(image)
+
+
+def test_load_image_rejects_16_bit_color(tmp_path: Path) -> None:
+    """Pillow opens 16-bit color as RGB and keeps only the high byte."""
+    path = tmp_path / "color16.png"
+    path.write_bytes(bytes.fromhex(
+        "89504e470d0a1a0a0000000d4948445200000001000000011002000000c0e78f9d"
+        "0000000f49444154789c63103209ab98b507000627026b0eded57a0000000049454e44ae426082"
+    ))
+    with pytest.raises(ValueError, match="8-bit"):
+        load_image(path)
 
 
 @pytest.mark.parametrize("orientation", [1, 6])
