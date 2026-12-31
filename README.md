@@ -109,6 +109,9 @@ with Session("medgemma", local_files_only=True) as session:
     print(reply.text)
 ```
 
+- `Session.generate` returns a `GenerationResult`. Read the answer from
+  `reply.text`. Prefix reuse defaults to `False` for `generate` and `True`
+  for `chat`. Set `reuse_cache` on the call to change it.
 - `Session` selects Metal automatically, reuses the KV prefix cache and vision
   feature cache across `session.chat(...)` turns (returning `ChatResult` with
   `.message`, `.text`, `.tool_calls`, and token/memory metrics), and releases MLX
@@ -223,8 +226,9 @@ The server binds 127.0.0.1:8080 by default; schemas are at `/docs` while it runs
 Install `med-vlm-mlx` alongside `medmlx` to register `medgemma` (versions 1 and
 1.5) and `medgemma-2` (E4B and 26B-A4B) natively through Python, CLI, and the
 [MedMLX MCP server](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md). Both
-accept a local checkpoint folder as `weights_path` and support `medmlx` cohort
-runs.
+require a local checkpoint folder as `weights_path` and support `medmlx` cohort
+runs. Check `model_type` in the folder's `config.json`. Use `medgemma` for
+`gemma3` and `medgemma-2` for `gemma4`.
 
 ```sh
 uv tool install --python 3.13 "medmlx[all,mcp]" --with "med-vlm-mlx>=0.6.2"
