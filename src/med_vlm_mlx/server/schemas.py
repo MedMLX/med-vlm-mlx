@@ -49,6 +49,18 @@ _REMOVED_REQUEST_FIELDS = {
     "context_management": "context compaction is outside the medical runtime",
     "adapter_path": "adapter loading is outside the medical runtime",
 }
+# Removed sampling options, with the values that never changed the output.
+# OpenAI-compatible clients send several of these by default.
+_REMOVED_SAMPLING_FIELDS: dict[str, tuple[object, ...]] = {
+    "min_p": (0,),
+    "top_n_sigma": (0,),
+    "p_less": (False,),
+    "typical_p": (1,),
+    "repetition_penalty": (1, 0),
+    "presence_penalty": (0,),
+    "frequency_penalty": (0,),
+    "logit_bias": ({},),
+}
 _VIDEO_PART_TYPES = frozenset({"video", "input_video", "video_url"})
 _AUDIO_PART_TYPES = frozenset({"audio", "input_audio"})
 
@@ -108,6 +120,13 @@ def _reject_unsupported_inputs(cls: type[BaseModel], data: object) -> object:
     for field, reason in _REMOVED_REQUEST_FIELDS.items():
         if request.get(field) is not None:
             raise ValueError(f"{field} is unsupported: {reason}")
+    for field, neutral in _REMOVED_SAMPLING_FIELDS.items():
+        value = request.get(field)
+        if value is not None and value not in neutral:
+            raise ValueError(
+                f"{field} is unsupported: sampling takes temperature, top_p, "
+                "top_k and seed"
+            )
     response_format = request.get("response_format")
     if response_format is not None and response_format != {"type": "text"}:
         raise ValueError(
@@ -314,38 +333,7 @@ class VLMRequest(FlexibleBaseModel):
     )
     top_p: float = Field(DEFAULT_TOP_P, description="Top-p sampling.")
     top_k: int = Field(0, description="Top-k sampling.")
-    min_p: float = Field(0.0, description="Min-p sampling.")
-    top_n_sigma: float = Field(
-        0.0, description="Top-n-sigma sampling. 0 disables; typical ~0.5-2.0."
-    )
-    p_less: bool = Field(
-        False, description="Hyperparameter-free p-less sampling (on/off)."
-    )
-    typical_p: float = Field(
-        1.0, description="Locally typical sampling. 1.0 disables; typical ~0.2-0.95."
-    )
     seed: int = Field(DEFAULT_SEED, description="Seed for random generation.")
-    repetition_penalty: float | None = Field(
-        default=None, description="Repetition penalty."
-    )
-    repetition_context_size: int | None = Field(
-        default=None, description="Repetition penalty context size."
-    )
-    presence_penalty: float | None = Field(
-        default=None, description="Presence penalty."
-    )
-    presence_context_size: int | None = Field(
-        default=None, description="Presence penalty context size."
-    )
-    frequency_penalty: float | None = Field(
-        default=None, description="Frequency penalty."
-    )
-    frequency_context_size: int | None = Field(
-        default=None, description="Frequency penalty context size."
-    )
-    logit_bias: JSONValue | None = Field(
-        default=None, description="Logit bias dict."
-    )
     enable_thinking: bool | None = Field(
         default=None,
         description=(

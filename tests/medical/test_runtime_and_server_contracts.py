@@ -7,6 +7,7 @@ import json
 import threading
 import time
 from collections.abc import Generator, Iterator, Sequence
+from itertools import product
 from pathlib import Path
 from threading import Event
 from typing import NoReturn, Protocol, cast
@@ -231,36 +232,30 @@ class _FakeArModel:
         return []
 
 
-def test_generate_step_logits_processor_and_buffer_growth() -> None:
-    """generate_step doubles its token buffer above 1025 tokens without mutating past slices."""
+def test_generate_step_logits_processor_sees_token_history() -> None:
+    """Each call receives the prompt followed by every token decoded so far."""
     model = cast(GenerationModelLike, _FakeArModel())
-    observed_histories: list[list[int]] = []
+    observed: list[list[int]] = []
 
-    def record_history(tokens: mx.array, logits: mx.array) -> mx.array:
-        observed_histories.append(array_int_list(tokens))
+    def record(tokens: mx.array, logits: mx.array) -> mx.array:
+        observed.append(array_int_list(tokens))
         return logits
 
-    steps = 1100
-    prompt = mx.array([[0]], dtype=mx.int32)
     outputs = [
-        int(tok)
-        for tok, _ in generate_step(
-            prompt,
+        token
+        for token, _ in generate_step(
+            mx.array([[0]], dtype=mx.int32),
             model,
             None,
             None,
-            max_tokens=steps,
+            max_tokens=4,
             temperature=0.0,
-            logits_processors=[record_history],
+            logits_processors=[record],
         )
-        if tok is not None
     ]
-    expected = [(idx % 5) + 1 for idx in range(steps)]
-    assert outputs == expected
-    # Pipelined generate_step pre-computes one lookahead step before stopping at max_tokens.
-    assert len(observed_histories) == steps + 1
-    assert observed_histories[0] == [0]
-    assert observed_histories[steps - 1] == [0, *expected[:-1]]
+    assert outputs == [1, 2, 3, 4]
+    # One lookahead step runs before generation stops at max_tokens.
+    assert observed == [list(range(length)) for length in range(1, 6)]
 
 
 def test_gemma4_chunked_prefill_matches_one_forward_pass() -> None:
@@ -354,7 +349,7 @@ def test_llguidance_mask_steps_do_not_alias_and_reject_nonfinite(
     mask0_snapshot = mask0.tolist()
 
     # After emitting '{' (token 1), another '{' must be masked out without mutating mask0.
-    mask1 = proc.process_last_token(1, logits)
+    mask1 = proc(mx.array([0, 1]), logits)
     evaluate(mask0, mask1)
     assert mask0.tolist() == mask0_snapshot
     assert float(cast(float, mask1[0, 1].item())) == float("-inf")
@@ -502,7 +497,7 @@ def test_get_cached_model_serializes_concurrent_loads(
         unload_model_sync()
 
 
-def test_chat_completions_thinking_tag_usage_stream_cleanup_and_preflight_inflight(
+def test_chat_completions_thinking_tag_usage_stream_cleanup_and_unload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Usage subtracts thinking tags, clamps at 0, cleans up generators, and balances in_flight."""
@@ -554,8 +549,6 @@ def test_chat_completions_thinking_tag_usage_stream_cleanup_and_preflight_inflig
             ),
         ],
     ]
-    fail_preflight = False
-
     class _CloseableTokens:
         def __init__(self, items: list[StreamingToken]) -> None:
             self._items = iter(items)
@@ -570,15 +563,8 @@ def test_chat_completions_thinking_tag_usage_stream_cleanup_and_preflight_inflig
             return None
 
     class _StubResponseGen:
-        def validate_context_budget(
-            self,
-            prompt: str,
-            images: object = None,
-            args: GenerationArguments | None = None,
-        ) -> None:
-            del prompt, images, args
-            if fail_preflight:
-                raise RuntimeError("boom during budget check")
+        def __init__(self, model: GenerationModelLike) -> None:
+            self.model = model
 
         def generate(
             self,
@@ -590,7 +576,7 @@ def test_chat_completions_thinking_tag_usage_stream_cleanup_and_preflight_inflig
             batch = emitted_sets.pop(0)
             return GenerationContext(uid=1, prompt_tokens=5), _CloseableTokens(batch)
 
-    runtime.response_generator = cast(ResponseGenerator, _StubResponseGen())
+    runtime.response_generator = cast(ResponseGenerator, _StubResponseGen(fake_model))
     try:
         with TestClient(
             app, base_url="http://localhost", raise_server_exceptions=False
@@ -605,7 +591,6 @@ def test_chat_completions_thinking_tag_usage_stream_cleanup_and_preflight_inflig
             assert resp.json()["usage"]["completion_tokens"] == 2
             latest_non_stream = metrics_store().snapshot()["latest"]
             assert latest_non_stream is not None
-            assert latest_non_stream.get("backend") == "stream_generate"
 
             stream_resp = client.post(
                 "/chat/completions",
@@ -625,43 +610,22 @@ def test_chat_completions_thinking_tag_usage_stream_cleanup_and_preflight_inflig
             assert usage_chunks[-1]["usage"]["completion_tokens"] == 2
             latest_stream = metrics_store().snapshot()["latest"]
             assert latest_stream is not None
-            assert latest_stream.get("backend") == "stream_generate"
 
             clamp_resp = client.post("/chat/completions", json=payload)
             assert clamp_resp.status_code == 200
             assert clamp_resp.json()["usage"]["completion_tokens"] == 0
 
-            # Non-PromptTooLongError during streaming preflight must not leak in_flight.
-            fail_preflight = True
-            preflight_err = client.post(
-                "/chat/completions", json={**payload, "stream": True}
+            # A worker unloaded or replaced after the model lookup is reported.
+            replacement = _StubResponseGen(
+                cast(GenerationModelLike, _FakeHttpModel("gemma4"))
             )
-            assert preflight_err.status_code == 500
-            assert metrics_store().snapshot()["summary"]["in_flight"] == 0
-            fail_preflight = False
-
-            # Fallback stream_generate path must close the underlying generator on failure.
-            runtime.response_generator = None
-            closed = Event()
-
-            def failing_stream(
-                *_args: object, **_kwargs: object
-            ) -> Generator[GenerationResult]:
-                try:
-                    yield GenerationResult(
-                        text="hi", token=12, prompt_tokens=5, generation_tokens=1
-                    )
-                    raise RuntimeError("fallback decode error")
-                finally:
-                    closed.set()
-
-            monkeypatch.setattr(server_openai, "stream_generate", failing_stream)
-            err_resp = client.post(
-                "/chat/completions", json={**payload, "stream": True}
-            )
-            assert err_resp.status_code == 200
-            assert closed.wait(timeout=2.0)
-            assert "Stream generation failed" in err_resp.text
+            for current, stream in product((None, replacement), (False, True)):
+                runtime.response_generator = cast(ResponseGenerator | None, current)
+                unloaded = client.post(
+                    "/chat/completions", json={**payload, "stream": stream}
+                )
+                assert unloaded.status_code == 503
+                assert "unloaded" in unloaded.text
             assert metrics_store().snapshot()["summary"]["in_flight"] == 0
     finally:
         runtime.response_generator = saved_rg
@@ -677,7 +641,7 @@ def test_response_generator_gemma4_cancellation_stop_and_none_token(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Gemma 4 worker isolates cancellations, emits token_count=0 for token=None, and stops."""
+    """The worker isolates cancellations, emits token_count=0 for token=None, and drains on stop."""
     fake_model = cast(GenerationModelLike, _FakeHttpModel("gemma4"))
     fast_tok = _make_fast_tokenizer(tmp_path)
     hooked = cast(_MutableTokenizerHooks, fast_tok)
@@ -715,6 +679,7 @@ def test_response_generator_gemma4_cancellation_stop_and_none_token(
             )
             return
         if call_count == 2:
+            second_done.set()
             yield GenerationResult(
                 text="final",
                 token=None,
@@ -722,7 +687,6 @@ def test_response_generator_gemma4_cancellation_stop_and_none_token(
                 generation_tokens=1,
                 finish_reason="stop",
             )
-            second_done.set()
             return
         third_started.set()
         release_third.wait(timeout=2.0)
@@ -749,18 +713,30 @@ def test_response_generator_gemma4_cancellation_stop_and_none_token(
         assert tokens2[0].token_count == 0
         assert tokens2[0].logprobs is None
 
-        # Hold request 3 active while queuing request 4 so stop_and_join cancels request 4.
+        # Shutdown finishes the running request and the one queued behind it.
         _ctx3, iter3 = worker.generate("{", args=GenerationArguments(max_tokens=4))
         assert third_started.wait(timeout=2.0)
-        _ctx4, iter4 = worker.generate("{", args=GenerationArguments(max_tokens=4))
+        queued: list[StreamingToken] = []
+        client = threading.Thread(
+            target=lambda: queued.extend(
+                worker.generate("{", args=GenerationArguments(max_tokens=4))[1]
+            )
+        )
+        client.start()
+        deadline = time.monotonic() + 2.0
+        while worker.requests.empty() and time.monotonic() < deadline:
+            time.sleep(0.005)
         releaser = threading.Timer(0.05, release_third.set)
         releaser.start()
         try:
             worker.stop_and_join(timeout=2.0)
         finally:
             releaser.cancel()
-        assert len(list(iter3)) == 1
-        assert list(iter4) == []
+        client.join(timeout=2.0)
+        assert [token.text for token in iter3] == ["late"]
+        assert [token.text for token in queued] == ["late"]
+        with pytest.raises(RuntimeError, match="shutting down"):
+            worker.generate("{", args=GenerationArguments(max_tokens=4))
     finally:
         release_third.set()
         worker.stop_and_join(timeout=2.0)

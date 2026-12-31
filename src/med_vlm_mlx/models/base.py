@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import (
     Protocol,
     Self,
-    TypeIs,
     runtime_checkable,
 )
 
@@ -19,16 +18,12 @@ import numpy as np
 from med_vlm_mlx.contracts import (
     CacheComponent,
     JSONValue,
-    KVBuffer,
     ProcessedInputs,
-    QuantizedTensor,
     is_json_object,
     is_json_value,
     numpy_to_mlx,
 )
 from med_vlm_mlx.models.cache import (
-    BatchQuantizedKVCache,
-    QuantizedKVCache,
     create_causal_mask,
 )
 
@@ -151,18 +146,6 @@ class BaseModelConfig:
         return result
 
 
-def _is_quantized_tensor(value: KVBuffer) -> TypeIs[QuantizedTensor]:
-    """Distinguish uniform quantization tuples from dense arrays."""
-    return isinstance(value, tuple)
-
-
-def kv_sequence_length(keys: KVBuffer) -> int:
-    """Read sequence length from dense or uniform-quantized keys."""
-    if _is_quantized_tensor(keys):
-        return keys[0].shape[-2]
-    return keys.shape[-2]
-
-
 @runtime_checkable
 class MaskCache(Protocol):
     """Cache that builds the attention mask for its stored layout."""
@@ -201,124 +184,21 @@ def create_attention_mask(
     return "causal"
 
 
-def align_attention_mask_to_scores(
-    mask: mx.array | str | None, scores: mx.array
-) -> mx.array | str | None:
-    """Broadcast an attention mask onto *scores* without mis-aligning batch vs heads.
-
-    Quantized GQA expands scores to 5D ``(B, n_kv_heads, n_repeats, L, K)`` while
-    batch left-pad masks are typically 4D ``(B, 1, L, K)``. Right-aligning those
-    shapes aliases ``B`` with ``n_kv_heads`` and crashes for multi-row batches
-    (upstream MLX-VLM issue #1567). Insert singleton dims *before* the last two
-    axes until ranks match so the layout is ``(B, 1, ..., 1, L, K)``.
-    """
-    if mask is None or isinstance(mask, str):
-        return mask
-
-    # Grow rank by inserting size-1 axes immediately before (L, K).
-    while mask.ndim < scores.ndim:
-        insert_at = max(mask.ndim - 2, 0)
-        mask = mx.expand_dims(mask, axis=insert_at)
-    return mask
-
-
-def quantized_scaled_dot_product_attention(
-    queries: mx.array,
-    q_keys: tuple[mx.array, mx.array, mx.array],
-    q_values: tuple[mx.array, mx.array, mx.array],
-    scale: float,
-    mask: mx.array | str | None,
-    group_size: int = 64,
-    bits: int = 8,
-) -> mx.array:
-    """Apply attention directly against uniformly quantized K/V tuples.
-
-    ``queries`` is ``(batch, query_heads, L, head_dim)`` and each packed tuple
-    holds ``(values, scales, biases)`` with ``n_kv_heads`` at axis ``-3``.
-    Grouped-query heads are expanded to ``(batch, n_kv_heads, repeats, L, D)``
-    for the quantized matmuls; the result is flattened back to query heads.
-    """
-    B, n_q_heads, L, D = queries.shape
-    n_kv_heads = q_keys[0].shape[-3]
-    n_repeats = n_q_heads // n_kv_heads
-
-    queries *= scale
-
-    if n_repeats > 1:
-        queries = mx.reshape(queries, (B, n_kv_heads, n_repeats, L, D))
-        q_keys = (
-            mx.expand_dims(q_keys[0], axis=-3),
-            mx.expand_dims(q_keys[1], axis=-3),
-            mx.expand_dims(q_keys[2], axis=-3),
-        )
-        q_values = (
-            mx.expand_dims(q_values[0], axis=-3),
-            mx.expand_dims(q_values[1], axis=-3),
-            mx.expand_dims(q_values[2], axis=-3),
-        )
-
-    scores = mx.quantized_matmul(
-        queries, *q_keys, transpose=True, group_size=group_size, bits=bits
-    )
-    if mask is not None:
-        if isinstance(mask, str):
-            qL, kL = scores.shape[-2:]
-            q_indices = mx.arange(kL - qL, kL)
-            k_indices = mx.arange(kL)
-            mask = q_indices[:, None] >= k_indices[None]
-        aligned_mask = align_attention_mask_to_scores(mask, scores)
-        assert isinstance(aligned_mask, mx.array)
-        mask = aligned_mask
-        if mask.dtype == mx.bool_:
-            scores = mx.where(mask, scores, mx.finfo(scores.dtype).min)
-        else:
-            scores += mask
-    scores = mx.softmax(scores, axis=-1, precise=True)
-    out = mx.quantized_matmul(
-        scores, *q_values, transpose=False, group_size=group_size, bits=bits
-    )
-
-    if n_repeats > 1:
-        out = mx.reshape(out, (B, n_q_heads, L, D))
-
-    return out
-
-
 def scaled_dot_product_attention(
     queries: mx.array,
-    keys: KVBuffer,
-    values: KVBuffer,
-    cache: CacheComponent | None,
+    keys: mx.array,
+    values: mx.array,
     scale: float,
     mask: mx.array | str | None,
     sinks: mx.array | None = None,
     window_size: int | None = None,
 ) -> mx.array:
-    """Apply cache-aware attention with an array mask or MLX causal sentinel.
+    """Apply attention with an array mask or MLX causal sentinel.
 
     ``window_size`` is passed to MLX's native sliding window, which keeps keys
     less than ``window_size`` positions from each query with the last query
     aligned to the last key. It is exact only for keys in temporal order.
     """
-    if isinstance(cache, (QuantizedKVCache, BatchQuantizedKVCache)):
-        if not _is_quantized_tensor(keys) or not _is_quantized_tensor(values):
-            raise TypeError("Uniform-quantized cache requires packed K/V tuples")
-        if sinks is not None:
-            raise ValueError("Quantized SDPA does not support attention sinks.")
-        if window_size is not None:
-            raise ValueError("Quantized SDPA does not support a native window.")
-        return quantized_scaled_dot_product_attention(
-            queries,
-            keys,
-            values,
-            scale=scale,
-            mask=mask,
-            group_size=cache.group_size,
-            bits=cache.bits,
-        )
-
-    if not isinstance(keys, mx.array) or not isinstance(values, mx.array):
-        raise TypeError("Dense attention requires array K/V state")
     return mx.fast.scaled_dot_product_attention(
         queries,
         keys,

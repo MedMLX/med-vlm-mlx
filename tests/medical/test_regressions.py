@@ -21,15 +21,17 @@ from typing_extensions import TypedDict
 from med_vlm_mlx.contracts import (
     CacheComponent,
     FloatArray,
-    ImageSource,
     ModelArgument,
     NumericArray,
     ProcessedInputs,
-    PromptInputs,
     array_int_list,
     evaluate,
 )
-from med_vlm_mlx.models.protocols import require_generation_model, require_language_model
+from med_vlm_mlx.models.protocols import (
+    GenerationConfigLike,
+    GenerationModelLike,
+    require_generation_model,
+)
 
 os.environ["MLX_ENABLE_TF32"] = "0"
 
@@ -50,11 +52,7 @@ from transformers.models.gemma3.modeling_gemma3 import (
 )
 from transformers.models.siglip.configuration_siglip import SiglipVisionConfig
 
-from med_vlm_mlx.generate.ar import (
-    GenerationBatch,
-    PromptProcessingBatch,
-    generate_step,
-)
+from med_vlm_mlx.generate.ar import generate_step
 from med_vlm_mlx.generate.common import GenerationResult, PromptCacheState
 from med_vlm_mlx.generate.dispatch import stream_generate
 from med_vlm_mlx.generate.types import StopCriteria
@@ -67,7 +65,8 @@ from med_vlm_mlx.models.gemma3.attention import (
 )
 from med_vlm_mlx.models.gemma3.language import Gemma3Model
 from med_vlm_mlx.models.gemma3.vision import VisionModel
-from med_vlm_mlx.server.generation import ResponseGenerator
+from med_vlm_mlx.server import generation as server_generation
+from med_vlm_mlx.server.generation import GenerationArguments, ResponseGenerator
 from med_vlm_mlx.tokenizer_utils import NaiveStreamingDetokenizer
 from med_vlm_mlx.utils import StoppingCriteria, ThinkingBudgetCriteria
 from med_vlm_mlx.vision_cache import VisionFeatureCache
@@ -94,15 +93,6 @@ class _GemmaRefModule(Protocol):
 
 class _TorchModule(Protocol):
     def manual_seed(self, seed: int) -> torch.Generator: ...
-
-
-class _WorkerWithGpuEmbed(Protocol):
-    def __call__(
-        self,
-        worker: ResponseGenerator,
-        inputs: ProcessedInputs,
-        images: list[ImageSource],
-    ) -> tuple[mx.array, PromptInputs]: ...
 
 
 class _VisionConfigWithHead(Protocol):
@@ -370,24 +360,31 @@ def test_generation_entry_points_populate_and_reuse_vision_cache(
 
     tokenizer = Tokenizer()
     model = require_generation_model(pair.model)
-    worker = ResponseGenerator.__new__(ResponseGenerator)
-    worker.model = model
-    worker.vision_cache = cache
+    inputs: ProcessedInputs = {
+        "input_ids": ids,
+        "pixel_values": pixels,
+        "attention_mask": mask,
+    }
+    def load_resources(
+        _path: str,
+    ) -> tuple[GenerationModelLike, Tokenizer, GenerationConfigLike]:
+        return model, tokenizer, model.config
 
-    def request() -> NumericArray | list[int] | None:
+    def prepared(*_: object, **__: object) -> ProcessedInputs:
+        return inputs
+
+    monkeypatch.setattr(server_generation, "load_model_resources", load_resources)
+    monkeypatch.setattr(server_generation, "prepare_inputs", prepared)
+    # Lazy arrays are tied to this thread's stream; the worker needs their values.
+    evaluate(pair.model.parameters(), ids, pixels, mask)
+    worker = ResponseGenerator("tiny", vision_cache=cache)
+
+    def request() -> list[int] | None:
         if entry == "http":
-            _, outputs = cast(
-                _WorkerWithGpuEmbed, vars(ResponseGenerator)["_gpu_embed"]
-            )(
-                worker,
-                {
-                    "input_ids": ids,
-                    "pixel_values": pixels,
-                    "attention_mask": mask,
-                },
-                [pixels],
+            _, tokens = worker.generate(
+                "", [pixels], GenerationArguments(max_tokens=2, temperature=0)
             )
-            return host(outputs["inputs_embeds"])
+            return [token.token for token in tokens]
         results = list(
             stream_generate(
                 model,
@@ -416,6 +413,7 @@ def test_generation_entry_points_populate_and_reuse_vision_cache(
 
     monkeypatch.setattr(VisionModel, "__call__", forbid_encoder)
     np.testing.assert_array_equal(request(), first)
+    worker.stop_and_join()
 
 
 def test_stream_generate_publishes_prompt_cache_before_final_result(
@@ -772,102 +770,6 @@ def test_gemma_public_chunk_policy_matches_whole_prefill(
         )
 
 
-@pytest.mark.parametrize("chunk_size", [1, 2, 4])
-@pytest.mark.parametrize("with_image", [False, True])
-def test_gemma_decoder_batch_matches_public_generation(
-    pair: GemmaPair, chunk_size: int, with_image: bool
-) -> None:
-    ids, pixels, mask = image_inputs()
-    if not with_image:
-        ids = mx.array([[2, 3, 4, 5, 6, 7, 8]])
-        pixels = None
-    expected = greedy_steps(pair, ids, pixels, mask)
-    features = pair.model.get_input_embeddings(ids, pixels, mask)
-    batch = PromptProcessingBatch(
-        model=require_language_model(pair.model.language_model),
-        uids=[0],
-        input_ids=[array_int_list(ids[0])],
-        max_tokens=[4],
-        inputs_embeds=features.inputs_embeds,
-        prompt_kwargs={
-            "prompt_key_validity": features.prompt_key_validity,
-            "prompt_image_blocks": features.prompt_image_blocks,
-        },
-        prefill_step_size=chunk_size,
-    )
-    assert batch.prefill_step_size == chunk_size
-    while batch.needs_processing():
-        batch.prompt_step()
-    generated = batch.generate(
-        sampler=lambda logprobs: mx.argmax(logprobs, axis=-1),
-        stop_criteria=lambda _: False,
-    )
-    assert isinstance(generated, GenerationBatch)
-    for ref_token, logprobs in expected:
-        assert isinstance(ref_token, int)
-        assert logprobs is not None
-        expected_logprob = logprobs[ref_token].item()
-        assert isinstance(expected_logprob, float)
-        response = generated.next()[0]
-        assert response.token == ref_token
-        assert response.token_logprob == pytest.approx(expected_logprob, abs=2e-5)
-
-
-@pytest.mark.parametrize("with_image", [False, True])
-@pytest.mark.parametrize("window", [4, 32])
-def test_gemma_padded_multirow_batch_matches_independent_generation(
-    with_image: bool, window: int
-) -> None:
-    pair = make_pair(sliding_window=window)
-    base_ids, pixels, _ = image_inputs()
-    if not with_image:
-        base_ids, pixels = mx.array([[2, 3, 4, 5, 6]]), None
-    rows = [
-        mx.concatenate([mx.array([[3] * extra], dtype=mx.int32), base_ids], axis=1)
-        for extra in range(3)
-    ]
-    expected = [greedy_steps(pair, ids, pixels, mx.ones(ids.shape)) for ids in rows]
-    width = max(ids.shape[1] for ids in rows)
-    embeddings: list[mx.array] = []
-    padded_ids: list[mx.array] = []
-    padding_masks: list[mx.array] = []
-    for ids in rows:
-        padding = width - ids.shape[1]
-        features = pair.model.get_input_embeddings(ids, pixels, mx.ones(ids.shape))
-        embeddings.append(
-            mx.pad(features.inputs_embeds, [(0, 0), (padding, 0), (0, 0)])
-        )
-        padded_ids.append(mx.pad(ids, [(0, 0), (padding, 0)]))
-        padding_masks.append(mx.pad(mx.ones(ids.shape), [(0, 0), (padding, 0)]))
-    validity, blocks = image_attention_metadata(
-        mx.concatenate(padded_ids), mx.concatenate(padding_masks), 63
-    )
-    batch = PromptProcessingBatch(
-        model=require_language_model(pair.model.language_model),
-        uids=list(range(3)),
-        input_ids=[array_int_list(ids[0]) for ids in rows],
-        max_tokens=[4] * 3,
-        inputs_embeds=mx.concatenate(embeddings),
-        prompt_kwargs={"prompt_key_validity": validity, "prompt_image_blocks": blocks},
-        prefill_step_size=2,
-    )
-    while batch.needs_processing():
-        batch.prompt_step()
-    generated = batch.generate(
-        sampler=lambda logits: mx.argmax(logits, axis=-1), stop_criteria=lambda _: False
-    )
-    for step in range(4):
-        responses = generated.next()
-        assert len(responses) == 3
-        for response in responses:
-            token, logprobs = expected[response.uid][step]
-            assert isinstance(token, int) and logprobs is not None
-            assert response.token == token
-            assert response.token_logprob == pytest.approx(
-                logprobs[token].item(), abs=2e-5
-            )
-
-
 def test_gemma_public_generation_preserves_padding_during_decode(
     pair: GemmaPair,
 ) -> None:
@@ -1035,32 +937,6 @@ class FixedLogitDecoder:
         **kwargs: ModelArgument,
     ) -> LanguageModelOutput:
         return LanguageModelOutput(self.logits[:, None, :])
-
-
-@pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
-def test_http_greedy_preserves_normalization_created_ties(dtype: mx.Dtype) -> None:
-    # All logits are finite. Subtracting logsumexp rounds the slightly higher
-    # second logit onto the first; the established normalized path chooses token0.
-    logits = mx.zeros((1, 8192), dtype=dtype)
-    logits[:, 1] = 1e-8 if dtype == mx.float32 else 1e-4
-    probabilities = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
-    assert mx.argmax(logits, axis=-1)[0].item() == 1
-    assert mx.argmax(probabilities, axis=-1)[0].item() == 0
-    batch = GenerationBatch(
-        model=FixedLogitDecoder(logits),
-        uids=[0],
-        inputs=mx.array([2]),
-        prompt_cache=[],
-        sampler=lambda scores: mx.argmax(scores, axis=-1),
-        stop_criteria=lambda _: False,
-        max_tokens=[2],
-        greedy_sampling=True,
-    )
-    batch.compute_logprobs = False
-    batch.next()
-    result = batch.next()[0]
-    assert result.token == 0
-    assert result.token_logprob == 0 and result.top_logprobs is None
 
 
 def test_gemma_complete_vision_to_logits_matches_transformers(pair: GemmaPair) -> None:

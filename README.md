@@ -114,15 +114,13 @@ with Session("medgemma", local_files_only=True) as session:
   `.message`, `.text`, `.tool_calls`, and token/memory metrics), and releases MLX
   memory on exit.
 - Lower-level functions (`load`, `apply_chat_template`, `generate`,
-  `stream_generate`, `chat`, `batch_generate`) remain available directly from
-  `med_vlm_mlx`.
+  `stream_generate`, `chat`) remain available directly from `med_vlm_mlx`.
 - `load` takes a local folder, or a Hub ID with `revision`. With `local_files_only=True`
   (and an optional `cache_dir`) it uses only the Hugging Face cache and raises instead of
   downloading.
 - `stream_generate` takes the same arguments and yields `GenerationResult` text segments;
   the prompt cache is saved before the final result, which has `finish_reason` and
   `token_ids`, including the stop token.
-- `batch_generate` supports Gemma 3 checkpoints and applies the chat template itself.
 
 ### MedGemma 2 tool calls
 
@@ -205,8 +203,8 @@ The server binds 127.0.0.1:8080 by default; schemas are at `/docs` while it runs
 - `--model-dir` adds folders to search for models.
 - Images use a base64 `data:image/...` URI in an `image_url` content part next to the
   text.
-- MedGemma 2 serves requests sequentially on a resident Metal worker. Gemma 3 requests
-  can be batched when their sampling, seed, and logprob settings match.
+- A resident Metal worker serves requests one at a time; concurrent requests wait in a
+  queue.
 
 ### Inputs and limitations
 

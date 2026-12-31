@@ -11,10 +11,9 @@ from med_vlm_mlx.contracts import AttentionCache, CacheComponent, ModelArgument,
 from med_vlm_mlx.models.base import (
     LanguageModelOutput,
     create_attention_mask,
-    kv_sequence_length,
     scaled_dot_product_attention,
 )
-from med_vlm_mlx.models.cache import BatchRotatingKVCache, KVCache, RotatingKVCache
+from med_vlm_mlx.models.cache import KVCache, RotatingKVCache
 from med_vlm_mlx.models.gemma3.attention import (
     cached_attention_mask,
     image_aligned_prefill_sizes,
@@ -124,19 +123,7 @@ class Attention(nn.Module):
             prompt_mask: Dense prompt mask or compact key validity. When given
                 it replaces ``mask``; this layer builds only its Q-by-K slice.
             image_blocks: Compact image IDs paired with two-dimensional validity.
-
-        Raises:
-            ValueError: If ``prompt_mask`` is combined with a rotating cache that
-                has ``keep > 0``, because the mask assumes a pure sliding window.
         """
-        if (
-            prompt_mask is not None
-            and isinstance(cache, (RotatingKVCache, BatchRotatingKVCache))
-            and getattr(cache, "keep", 0)
-        ):
-            raise ValueError(
-                "Gemma image attention requires a rotating cache with keep=0"
-            )
         B, L, _ = x.shape
         queries, keys, values = self.q_proj(x), self.k_proj(x), self.v_proj(x)
         queries = mx.transpose(
@@ -151,8 +138,6 @@ class Attention(nn.Module):
         queries = self.q_norm(queries)
         keys = self.k_norm(keys)
 
-        # RoPE excludes each row's left padding; the prompt mask uses shared
-        # padded columns. A batched cache therefore supplies two coordinates.
         offset = (
             (prompt_position(cache) if prompt_offset is None else prompt_offset)
             if prompt_mask is not None
@@ -169,13 +154,12 @@ class Attention(nn.Module):
         if prompt_mask is not None:
             # A full rotating cache returns keys in ring-buffer order during
             # single-token decode, so roll the mask columns to match.
-            key_len = kv_sequence_length(keys)
+            key_len = keys.shape[-2]
             rotation = (
                 cache.position % cache.max_size
-                if isinstance(cache, (RotatingKVCache, BatchRotatingKVCache))
+                if isinstance(cache, RotatingKVCache)
                 and L == 1
                 and key_len == cache.max_size
-                and (not isinstance(cache, BatchRotatingKVCache) or cache.rotated)
                 else 0
             )
             cache_key = (self.is_sliding, offset, key_len, rotation)
@@ -194,7 +178,7 @@ class Attention(nn.Module):
                 if mask_cache is not None:
                     mask_cache[cache_key] = mask
         elif isinstance(mask, mx.array):
-            key_len = kv_sequence_length(keys)
+            key_len = keys.shape[-2]
             if mask.shape[-1] != key_len:
                 mask = mask[..., -key_len:]
 
@@ -202,7 +186,6 @@ class Attention(nn.Module):
             queries,
             keys,
             values,
-            cache,
             scale=self.scale,
             mask=mask,
             window_size=self.window_size if isinstance(mask, str) else None,
@@ -483,13 +466,6 @@ class Gemma3Model(nn.Module):
         global_offset: int | None = None
         local_offset: int | None = None
         if prompt_mask is not None:
-            for c in cache:
-                if isinstance(c, (RotatingKVCache, BatchRotatingKVCache)) and getattr(
-                    c, "keep", 0
-                ):
-                    raise ValueError(
-                        "Gemma image attention requires a rotating cache with keep=0"
-                    )
             global_offset = prompt_position(
                 global_cache
                 if global_cache is not None
@@ -534,22 +510,9 @@ class Gemma3Model(nn.Module):
 
             if prompt_key_validity is not None and all_valid:
                 prompt_length = prompt_key_validity.shape[1]
-                if not has_images:
+                if not has_images or global_offset >= prompt_length:
                     prompt_mask = None
                     prompt_image_blocks = None
-                elif global_offset >= prompt_length:
-                    if (
-                        local_cache is None
-                        or not isinstance(local_cache, BatchRotatingKVCache)
-                        or not local_cache.has_left_padding()
-                    ):
-                        prompt_mask = None
-                        prompt_image_blocks = None
-                    else:
-                        local_offset = prompt_position(local_cache)
-                        if local_offset >= prompt_length:
-                            prompt_mask = None
-                            prompt_image_blocks = None
 
         global_mask = sliding_window_mask = None
         if mask is None and prompt_mask is None:
@@ -565,9 +528,7 @@ class Gemma3Model(nn.Module):
                 sliding_window_mask = create_attention_mask(
                     h, local_cache, window_size=self.window_size
                 )
-        elif (
-            prompt_mask is not None and local_offset is None and local_cache is not None
-        ):
+        elif prompt_mask is not None and local_cache is not None:
             if local_cache is global_cache or (
                 isinstance(local_cache, RotatingKVCache)
                 and isinstance(global_cache, KVCache)
@@ -607,11 +568,6 @@ class Gemma3Model(nn.Module):
                         and isinstance(ref_cache, RotatingKVCache)
                         and c.offset == ref_cache.offset
                     )
-                    or (
-                        isinstance(c, BatchRotatingKVCache)
-                        and isinstance(ref_cache, BatchRotatingKVCache)
-                        and c.buffer_offset == ref_cache.buffer_offset
-                    )
                 ):
                     layer_offset = ref_offset
 
@@ -647,8 +603,7 @@ class LanguageModel(nn.Module):
     ) -> bool:
         """Allow aligned compact prompts; keep explicit bidirectional masks whole.
 
-        The HTTP batcher receives this decoder without the outer vision model's
-        policy. Future-visible entries identify image blocks in its prepared mask.
+        Future-visible entries identify image blocks in its prepared mask.
         Compact prompts use ``prefill_chunk_sizes`` to align image boundaries.
         """
         mask = (prefill_kwargs or {}).get("attention_mask_4d")
@@ -735,9 +690,7 @@ class LanguageModel(nn.Module):
     def make_cache(self):
         """Return per-layer caches: ``KVCache`` (global) or ``RotatingKVCache``.
 
-        Sliding layers get a rotating cache of ``sliding_window`` entries with
-        ``keep=0``, which the image attention mask requires because it assumes a
-        pure sliding window.
+        Sliding layers get a rotating cache of ``sliding_window`` entries.
         """
         caches: list[KVCache | RotatingKVCache] = []
         for i in range(self.config.num_hidden_layers):
@@ -748,9 +701,6 @@ class LanguageModel(nn.Module):
                 caches.append(KVCache())
             else:
                 caches.append(
-                    RotatingKVCache(
-                        max_size=self.config.sliding_window,
-                        keep=0,
-                    )
+                    RotatingKVCache(max_size=self.config.sliding_window)
                 )
         return caches

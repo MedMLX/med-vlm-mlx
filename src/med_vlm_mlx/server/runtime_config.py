@@ -18,9 +18,7 @@ from typing import (
 from med_vlm_mlx.contracts import JSONObject, JSONValue
 
 type SettingValue = str | int | float | bool | None
-type KnobType = Literal[
-    "bool", "int", "int_or_none", "float_or_none", "str", "str_or_none"
-]
+type KnobType = Literal["int", "float_or_none"]
 
 
 class KnobSpec(TypedDict):
@@ -69,38 +67,6 @@ KNOBS: tuple[
     ...,
 ] = (
     (
-        "kv_bits",
-        "float_or_none",
-        None,
-        TEXT_KINDS,
-        None,
-        "KV bits; null = model default.",
-    ),
-    (
-        "kv_group_size",
-        "int_or_none",
-        None,
-        TEXT_KINDS,
-        None,
-        "KV quantization group size.",
-    ),
-    (
-        "quantized_kv_start",
-        "int_or_none",
-        None,
-        TEXT_KINDS,
-        None,
-        "Quantized KV start layer.",
-    ),
-    (
-        "max_kv_size",
-        "int_or_none",
-        None,
-        TEXT_KINDS,
-        None,
-        "Requested context budget (tokens).",
-    ),
-    (
         "token_queue_timeout",
         "float_or_none",
         DEFAULT_TOKEN_QUEUE_TIMEOUT,
@@ -131,22 +97,7 @@ _KNOB_SPEC: dict[str, KnobSpec] = {
 
 # Knobs that are naturally live (applied per request) and must never trigger a
 # model reload, so they are excluded from the cache-key fingerprint.
-_LIVE_KNOBS: tuple[str, ...] = ("max_kv_size", "token_queue_timeout")
-
-
-def _env_float(
-    name: str, default: float | None, *, zero_is_none: bool = True
-) -> float | None:
-    raw = os.environ.get(name)
-    if raw is None or raw == "":
-        return default
-    value = _json_float(raw)
-    return default if zero_is_none and value == 0 else value
-
-
-def _env_int(name: str, default: int | None) -> int | None:
-    raw = os.environ.get(name)
-    return _json_int(raw) if raw else default
+_LIVE_KNOBS: tuple[str, ...] = ("token_queue_timeout",)
 
 
 def _env_token_queue_timeout() -> float | None:
@@ -173,10 +124,6 @@ class RuntimeConfig:
     defaults so ``apply_changes(op="replace")`` can restore them.
     """
 
-    kv_bits: float | None = None
-    kv_group_size: int | None = None
-    quantized_kv_start: int | None = None
-    max_kv_size: int | None = None
     token_queue_timeout: float | None = DEFAULT_TOKEN_QUEUE_TIMEOUT
     vision_cache_size: int = 20
 
@@ -195,10 +142,6 @@ class RuntimeConfig:
         ``replace`` update.
         """
         cfg = cls(
-            kv_bits=_env_float("KV_BITS", None),
-            kv_group_size=_env_int("KV_GROUP_SIZE", None),
-            quantized_kv_start=_env_int("QUANTIZED_KV_START", None),
-            max_kv_size=_env_int("MAX_KV_SIZE", None),
             token_queue_timeout=_env_token_queue_timeout(),
             vision_cache_size=int(os.environ.get("MLX_VLM_VISION_CACHE_SIZE", "20")),
         )
@@ -252,7 +195,7 @@ class RuntimeConfig:
                     continue
                 spec = _KNOB_SPEC[name]
                 try:
-                    value = _coerce(spec["type"], raw, spec.get("allowed"))
+                    value = _coerce(spec["type"], raw)
                     if (
                         name == "token_queue_timeout"
                         and isinstance(value, (int, float))
@@ -302,42 +245,10 @@ class RuntimeConfig:
         return hashlib.sha256(blob).hexdigest()
 
 
-def _coerce(
-    kind: str, raw: JSONValue, allowed: list[str] | None = None
-) -> SettingValue:
-    if kind == "bool":
-        if isinstance(raw, bool):
-            return raw
-        if isinstance(raw, (int, float)):
-            return bool(raw)
-        if isinstance(raw, str):
-            lowered = raw.strip().lower()
-            if lowered in ("1", "true", "yes", "on"):
-                return True
-            if lowered in ("0", "false", "no", "off", ""):
-                return False
-        raise ValueError(f"expected a boolean, got {raw!r}")
+def _coerce(kind: KnobType, raw: JSONValue) -> SettingValue:
     if kind == "int":
         return _json_int(raw)
-    if kind == "int_or_none":
-        if raw is None or raw == "":
-            return None
-        return _json_int(raw)
-    if kind == "float_or_none":
-        if raw is None or raw == "":
-            return None
-        value = _json_float(raw)
-        return None if value == 0 else value
-    if kind == "str":
-        if raw is None:
-            raise ValueError("expected a string, got null")
-        value = str(raw)
-    elif kind == "str_or_none":
-        if raw is None or raw == "":
-            return None
-        value = str(raw)
-    else:
-        raise ValueError(f"unsupported knob type {kind!r}")
-    if allowed is not None and value not in allowed:
-        raise ValueError(f"expected one of {allowed}, got {value!r}")
-    return value
+    if raw is None or raw == "":
+        return None
+    value = _json_float(raw)
+    return None if value == 0 else value

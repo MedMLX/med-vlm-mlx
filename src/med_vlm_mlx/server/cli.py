@@ -27,7 +27,6 @@ class ServerArguments(argparse.Namespace):
     api_key: str | None
     max_tokens: int
     prefill_step_size: int
-    kv_bits: int | None
     log_level: str
 
 
@@ -37,7 +36,7 @@ def _is_loopback_host(host: str) -> bool:
 
 
 def parse_arguments(argv: list[str] | None = None) -> ServerArguments:
-    """Parse medical model selection, networking and cache controls."""
+    """Parse medical model selection, networking and generation limits."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
@@ -46,7 +45,6 @@ def parse_arguments(argv: list[str] | None = None) -> ServerArguments:
     parser.add_argument("--api-key", help="Bearer token for API requests.")
     parser.add_argument("--max-tokens", type=int, default=2048)
     parser.add_argument("--prefill-step-size", type=int, default=2048)
-    parser.add_argument("--kv-bits", type=int, choices=(2, 4, 8))
     parser.add_argument(
         "--log-level", default="info", choices=("debug", "info", "warning", "error")
     )
@@ -71,7 +69,6 @@ def configure_server(args: ServerArguments) -> None:
         "MLX_VLM_SERVER_API_KEY": args.api_key,
         "MLX_VLM_MAX_TOKENS": str(args.max_tokens),
         "PREFILL_STEP_SIZE": str(args.prefill_step_size),
-        "KV_BITS": str(args.kv_bits) if args.kv_bits is not None else None,
     }
     if args.model_dir is not None:
         values[MODEL_PATHS_ENV] = os.pathsep.join(

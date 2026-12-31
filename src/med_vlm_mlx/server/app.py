@@ -24,19 +24,12 @@ from starlette.responses import Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from med_vlm_mlx.contracts import (
-    ImageSource,
     JSONObject,
     JSONValue,
 )
 from med_vlm_mlx.server.generation import (
-    GenerationArguments,
-    PromptTooLongError,
     ResponseGenerator,
     ServerMetricsStore,
-    get_configured_context_limit,
-    get_kv_group_size,
-    get_quantized_kv_bits,
-    get_quantized_kv_start,
     get_top_logprobs_k,
 )
 from med_vlm_mlx.server.model_discovery import MODEL_PATHS_ENV, discover_models
@@ -137,12 +130,6 @@ def _server_runtime_snapshot() -> JSONObject:
     config = default_cache.get("config")
     text_config = getattr(config, "text_config", None)
     native_context_size = getattr(text_config, "max_position_embeddings", None)
-    configured_context_limit = get_configured_context_limit()
-    effective_context_limit = (
-        min(native_context_size, configured_context_limit)
-        if native_context_size is not None and configured_context_limit is not None
-        else configured_context_limit or native_context_size
-    )
     queue_depth = (
         0
         if runtime.response_generator is None
@@ -161,54 +148,11 @@ def _server_runtime_snapshot() -> JSONObject:
             },
             "model_kind": default_cache.get("model_kind", "text_generation"),
             "loaded_context_size": native_context_size,
-            "configured_context_limit": configured_context_limit,
-            "effective_context_limit": effective_context_limit,
-            "continuous_batching_enabled": runtime.response_generator is not None,
             "request_queue_depth": queue_depth,
             "preload_failures": dict(runtime.preload_failures),
         },
         strict=True,
     )
-
-
-async def _preflight_stream_context_budget(
-    *,
-    endpoint: str,
-    model: str,
-    prompt: str,
-    images: list[ImageSource] | None = None,
-    args: GenerationArguments,
-):
-    """Reject over-budget streaming requests before the HTTP stream starts."""
-    if runtime.response_generator is None:
-        return
-    try:
-        await asyncio.to_thread(
-            runtime.response_generator.validate_context_budget,
-            prompt,
-            images=images,
-            args=args,
-        )
-    except PromptTooLongError as e:
-        metrics_store().record_failure(
-            endpoint=endpoint,
-            model=model,
-            stream=True,
-            error=str(e),
-        )
-        mx.clear_cache()
-        gc.collect()
-        raise HTTPException(status_code=400, detail=str(e)) from e
-    except BaseException as e:
-        metrics_store().record_failure(
-            endpoint=endpoint,
-            model=model,
-            stream=True,
-            error=type(e).__name__,
-        )
-        mx.clear_cache()
-        gc.collect()
-        raise
 
 
 def _count_thinking_tag_tokens(
@@ -267,6 +211,7 @@ def _make_logprob_content(
 # Shared mutable server runtime state.
 runtime.metrics = ServerMetricsStore()
 _MODEL_CACHE_LOCK = RLock()
+SHUTDOWN_TIMEOUT_S = 10.0
 
 
 @asynccontextmanager
@@ -278,7 +223,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        await asyncio.to_thread(unload_model_sync)
+        await asyncio.to_thread(unload_model_sync, SHUTDOWN_TIMEOUT_S)
 
 
 app = FastAPI(
@@ -293,7 +238,8 @@ inference_router = APIRouter(
 )
 
 
-def _unload_model_cache_group(cache_group: str) -> bool:
+def _unload_model_cache_group(cache_group: str, timeout: float | None = None) -> bool:
+    """Drain and drop one worker. Without a timeout its memory is free on return."""
     with _MODEL_CACHE_LOCK:
         registry = _model_cache_registry()
         cache = registry.for_kind(cache_group)
@@ -309,7 +255,7 @@ def _unload_model_cache_group(cache_group: str) -> bool:
         response_generator = cache.get("response_generator")
         if response_generator is not None:
             logger.info("Stopping response generator.")
-            response_generator.stop_and_join()
+            response_generator.stop_and_join(timeout)
             if runtime.response_generator is response_generator:
                 runtime.response_generator = None
 
@@ -325,23 +271,10 @@ def _unload_model_cache_group(cache_group: str) -> bool:
 def _create_response_generator(
     model_path: str, vision_cache: VisionFeatureCache
 ) -> ResponseGenerator:
-    """Create the worker with the configured medical cache policy."""
-    cfg = runtime.config
-    kv_bits = cfg.kv_bits if cfg.kv_bits is not None else get_quantized_kv_bits()
-    group_size = (
-        cfg.kv_group_size if cfg.kv_group_size is not None else get_kv_group_size()
-    )
-    quantized_start = (
-        cfg.quantized_kv_start
-        if cfg.quantized_kv_start is not None
-        else get_quantized_kv_start()
-    )
+    """Create the generation worker for one checkpoint."""
     return ResponseGenerator(
         model_path=model_path,
         vision_cache=vision_cache,
-        kv_bits=kv_bits,
-        kv_group_size=group_size,
-        quantized_kv_start=quantized_start,
         top_logprobs_k=get_top_logprobs_k(),
     )
 
@@ -401,22 +334,21 @@ def get_cached_model(
 
 
 # Synchronous unload function for internal use
-def unload_model_sync() -> bool:
-    """Request worker shutdown and remove model-specific cache registrations.
+def unload_model_sync(timeout: float | None = None) -> bool:
+    """Finish admitted requests, stop the worker and drop its cache registrations.
 
-    The worker may continue draining after its bounded join timeout.
+    A worker still draining after ``timeout`` seconds continues in the background.
     """
     with _MODEL_CACHE_LOCK:
         unloaded = False
         for group, _ in list(_model_cache_registry().items()):
-            unloaded = _unload_model_cache_group(group) or unloaded
+            unloaded = _unload_model_cache_group(group, timeout) or unloaded
         runtime.response_generator = None
         return unloaded
 
 
 _protocol_deps = ProtocolServices(
     get_cached_model=get_cached_model,
-    preflight_stream_context_budget=_preflight_stream_context_budget,
     count_thinking_tag_tokens=_count_thinking_tag_tokens,
     make_logprob_content=_make_logprob_content,
 )
@@ -498,9 +430,6 @@ async def health_check(request: Request):
         "loaded_model": runtime["loaded_model"],
         "loaded_models": runtime["loaded_models"],
         "loaded_context_size": runtime["loaded_context_size"],
-        "configured_context_limit": runtime["configured_context_limit"],
-        "effective_context_limit": runtime["effective_context_limit"],
-        "continuous_batching_enabled": runtime["continuous_batching_enabled"],
     }
 
 

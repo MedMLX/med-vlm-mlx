@@ -16,19 +16,10 @@ from med_vlm_mlx.version import __version__
 if TYPE_CHECKING:
     from med_vlm_mlx.convert import convert as convert
     from med_vlm_mlx.generate import (
-        BatchResponse as BatchResponse,
-    )
-    from med_vlm_mlx.generate import (
-        BatchStats as BatchStats,
-    )
-    from med_vlm_mlx.generate import (
         GenerationResult as GenerationResult,
     )
     from med_vlm_mlx.generate import (
         PromptCacheState as PromptCacheState,
-    )
-    from med_vlm_mlx.generate import (
-        batch_generate as batch_generate,
     )
     from med_vlm_mlx.generate import (
         generate as generate,
@@ -62,15 +53,12 @@ if TYPE_CHECKING:
 atexit.register(clear_mlx_streams)
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
-    "BatchResponse": ("med_vlm_mlx.generate", "BatchResponse"),
-    "BatchStats": ("med_vlm_mlx.generate", "BatchStats"),
     "ChatResult": ("med_vlm_mlx.session", "ChatResult"),
     "GenerationResult": ("med_vlm_mlx.generate", "GenerationResult"),
     "PromptCacheState": ("med_vlm_mlx.generate", "PromptCacheState"),
     "Session": ("med_vlm_mlx.session", "Session"),
     "VisionFeatureCache": ("med_vlm_mlx.vision_cache", "VisionFeatureCache"),
     "apply_chat_template": ("med_vlm_mlx.prompt_utils", "apply_chat_template"),
-    "batch_generate": ("med_vlm_mlx.generate", "batch_generate"),
     "chat": ("med_vlm_mlx.tool_calls", "chat"),
     "convert": ("med_vlm_mlx.convert", "convert"),
     "generate": ("med_vlm_mlx.generate", "generate"),
@@ -84,8 +72,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 __all__ = [
-    "BatchResponse",
-    "BatchStats",
     "ChatResult",
     "GenerationResult",
     "PromptCacheState",
@@ -93,7 +79,6 @@ __all__ = [
     "VisionFeatureCache",
     "__version__",
     "apply_chat_template",
-    "batch_generate",
     "chat",
     "convert",
     "generate",

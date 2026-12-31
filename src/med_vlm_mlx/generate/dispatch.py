@@ -139,7 +139,7 @@ def _cache_fully_retained(c: CacheEntry) -> bool:
     max_size = getattr(c, "max_size", None)
     if max_size is not None:  # RotatingKVCache: reusable until the window wraps
         return int(getattr(c, "offset", 0) or 0) <= int(max_size)
-    return True  # KVCache / QuantizedKVCache retain the whole sequence
+    return True  # KVCache retains the whole sequence
 
 
 def _prefix_cache_trim_amount(
@@ -264,7 +264,7 @@ def stream_generate(
     )
 
     # The embedding owner keys processed pixels and caches the exact projected
-    # features it consumes; HTTP batching uses this same boundary.
+    # features it consumes;
     if vision_cache is not None and pixel_values is not None:
         kwargs["vision_cache"] = vision_cache
 
@@ -344,9 +344,17 @@ def stream_generate(
                 "The thinking start marker must encode to at least one token"
             )
         thinking_start_token_id = start_ids[-1]
-        prompt_preopens_thinking = thinking_start_token_id in array_int_list(
-            input_ids.flatten()
+        end_ids = tokenizer.encode(thinking_end_token, add_special_tokens=False)
+        # Open only when the prompt's last start marker has no end marker after it.
+        last_marker = next(
+            (
+                token_id
+                for token_id in reversed(array_int_list(input_ids.flatten()))
+                if token_id in (thinking_start_token_id, *end_ids[-1:])
+            ),
+            None,
         )
+        prompt_preopens_thinking = last_marker == thinking_start_token_id
         tokenizer.thinking_budget_criteria = ThinkingBudgetCriteria(
             tokenizer=tokenizer,
             thinking_budget=thinking_budget,
@@ -362,10 +370,7 @@ def stream_generate(
     # Ensure we have a prompt_cache we can track for reuse.
     if "prompt_cache" not in kwargs:
         language_model = model.language_model
-        created_cache = cache.make_prompt_cache(
-            language_model,
-            max_kv_size=kwargs.get("max_kv_size"),
-        )
+        created_cache = cache.make_prompt_cache(language_model)
         if not is_cache_entry_list(created_cache):
             raise TypeError(
                 "Generation requires cache entries exposing state and metadata"
@@ -403,8 +408,6 @@ def stream_generate(
         logprobs: mx.array | None = None
         n = -1
         for n, (token, logprobs) in enumerate(gen):
-            # stream_generate decodes one sequence; batched token arrays are
-            # handled by BatchGenerator rather than a scalar detokenizer.
             assert isinstance(token, int)
             if n == 0:
                 prompt_time = time.perf_counter() - tic

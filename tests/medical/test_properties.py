@@ -13,23 +13,19 @@ from hypothesis import strategies as st
 
 from med_vlm_mlx.contracts import (
     NumericArray,
-    array_int_list,
     evaluate,
-    parse_int,
 )
 from med_vlm_mlx.generate.ar import normalize_resize_shape
-from med_vlm_mlx.models.cache import BatchRotatingKVCache, RotatingKVCache
+from med_vlm_mlx.models.cache import RotatingKVCache
 from med_vlm_mlx.models.gemma3 import Model as GemmaModel
 from med_vlm_mlx.models.gemma3 import ModelConfig as GemmaConfig
 from med_vlm_mlx.models.gemma3 import TextConfig, VisionConfig
 from med_vlm_mlx.models.gemma3.attention import (
     cached_attention_mask,
     image_attention_mask,
-    image_attention_metadata,
 )
-from med_vlm_mlx.models.gemma3.language import Attention
 from med_vlm_mlx.models.gemma3.vision import SigLipVisionModel
-from med_vlm_mlx.sample_utils import apply_min_p, apply_top_p
+from med_vlm_mlx.sample_utils import apply_top_p
 from med_vlm_mlx.server.request_normalization import build_gen_args
 from med_vlm_mlx.server.schemas import ChatRequest
 from med_vlm_mlx.utils import load_image
@@ -188,90 +184,33 @@ def test_load_rgb_image_preserves_orientation_and_ownership(orientation: int) ->
 @settings(max_examples=40, deadline=None)
 @given(
     max_size=st.integers(min_value=2, max_value=8),
-    pad1=st.integers(min_value=0, max_value=3),
-    pad2=st.integers(min_value=0, max_value=3),
-    steps1=st.integers(min_value=5, max_value=12),
-    steps2_concat=st.integers(min_value=1, max_value=10),
-)
-def test_prop_batch_rotating_cache_rotate_and_extend_masks_padding(
-    max_size: int, pad1: int, pad2: int, steps1: int, steps2_concat: int
-) -> None:
-    """BatchRotatingKVCache keeps left_padding non-negative and masked across rotate/extend."""
-    total_steps1 = max(steps1, max_size + 2)
-    c1 = BatchRotatingKVCache(max_size=max_size, left_padding=[pad1])
-    for i in range(total_steps1):
-        k = mx.full((1, 1, 1, 4), float(i + 1))
-        v = mx.full((1, 1, 1, 4), float(i + 1))
-        c1.update_and_fetch(k, v)
-    assert parse_int(mx.min(c1.left_padding).item()) >= 0
-
-    c2 = BatchRotatingKVCache(max_size=max_size, left_padding=[pad2])
-    c2.update_and_fetch(
-        mx.ones((1, 1, steps2_concat, 4)), mx.ones((1, 1, steps2_concat, 4))
-    )
-
-    c1.extend(c2)
-    assert parse_int(mx.min(c1.left_padding).item()) >= 0
-
-    mask = c1.make_mask(1, window_size=max_size, return_array=True)
-    assert isinstance(mask, mx.array)
-    if c1.keys is not None and not c1.rotated:
-        lp = array_int_list(c1.left_padding)
-        mask_np = _host(mask)
-        for row_idx, pad_count in enumerate(lp):
-            visible_limit = min(pad_count, mask_np.shape[-1])
-            if visible_limit > 0 and c1.position <= max_size:
-                trim_amount = max(0, c1.position - max_size)
-                surviving_pad = max(0, pad_count - trim_amount)
-                if surviving_pad > 0:
-                    for j in range(1, min(surviving_pad, mask_np.shape[-1])):
-                        assert not bool(mask_np[row_idx, 0, 0, j])
-
-
-@settings(max_examples=40, deadline=None)
-@given(
-    max_size=st.integers(min_value=2, max_value=8),
     steps=st.integers(min_value=0, max_value=16),
     trim_n=st.integers(min_value=-5, max_value=20),
 )
-def test_prop_rotating_caches_trim_never_negative(
+def test_prop_rotating_cache_trim_never_negative(
     max_size: int, steps: int, trim_n: int
 ) -> None:
     """Rotating cache trims keep offsets non-negative and are no-ops when untrimmable."""
-    rc = RotatingKVCache(max_size=max_size, keep=0)
-    brc = BatchRotatingKVCache(max_size=max_size, left_padding=[0])
+    rc = RotatingKVCache(max_size=max_size)
     for _ in range(steps):
         k = mx.ones((1, 1, 1, 4))
         rc.update_and_fetch(k, k)
-        brc.update_and_fetch(k, k)
 
     rc_before = (rc.offset, rc.position)
-    brc_before = (brc.buffer_offset, brc.position)
     rc_trimmable = rc.is_trimmable()
-    brc_trimmable = brc.is_trimmable()
 
     rc_removed = rc.trim(trim_n)
-    brc_removed = brc.trim(trim_n)
 
     assert rc.offset >= 0 and rc.position >= 0
-    assert brc.buffer_offset >= 0 and brc.position >= 0
     if not rc_trimmable or trim_n <= 0:
         assert rc_removed == 0
         assert (rc.offset, rc.position) == rc_before
-    if not brc_trimmable or trim_n <= 0:
-        assert brc_removed == 0
-        assert (brc.buffer_offset, brc.position) == brc_before
 
 
 @settings(max_examples=40, deadline=None)
 @given(
     batch=st.integers(min_value=1, max_value=3),
     vocab=st.integers(min_value=1, max_value=24),
-    min_tokens=st.integers(min_value=1, max_value=40),
-    min_p=st.one_of(
-        st.just(0.0),
-        st.floats(min_value=1e-6, max_value=1.0, allow_nan=False, allow_infinity=False),
-    ),
     top_p=st.one_of(
         st.just(0.0),
         st.just(1.0),
@@ -282,12 +221,10 @@ def test_prop_rotating_caches_trim_never_negative(
 def test_prop_sampling_bounds_never_crash_and_keep_tokens(
     batch: int,
     vocab: int,
-    min_tokens: int,
-    min_p: float,
     top_p: float,
     extreme_neg: bool,
 ) -> None:
-    """min_p and top_p filtering preserve finite candidate floors across extreme logits."""
+    """top_p filtering keeps at least one candidate across extreme logits."""
     if extreme_neg:
         raw = np.full((batch, vocab), -1000.0, dtype=np.float32)
         raw[:, 0] = -999.0
@@ -295,14 +232,6 @@ def test_prop_sampling_bounds_never_crash_and_keep_tokens(
         rng = np.random.default_rng(batch * 31 + vocab)
         raw = rng.standard_normal((batch, vocab)).astype(np.float32)
     logprobs = mx.array(raw)
-
-    out_min = apply_min_p(logprobs, min_p=min_p, min_tokens_to_keep=min_tokens)
-    evaluate(out_min)
-    out_min_np = _host(out_min)
-    if min_p == 0.0:
-        np.testing.assert_array_equal(out_min_np, raw)
-    expected_min_keep = min(min_tokens, vocab)
-    assert np.all(np.isfinite(out_min_np).sum(axis=-1) >= expected_min_keep)
 
     out_top = apply_top_p(logprobs, top_p=top_p)
     evaluate(out_top)
@@ -353,55 +282,6 @@ def test_prop_cached_attention_mask_never_indexes_tail_for_negative_keys(
     dense_np = _host(dense_mask)
     np.testing.assert_array_equal(compact_np, dense_np)
     assert not np.any(compact_np[..., :extra_keys])
-
-
-def test_attention_rejects_rotating_cache_with_nonzero_keep() -> None:
-    """Attention rejects rotating KV caches configured with keep != 0."""
-    cfg = TextConfig(
-        model_type="gemma3_text",
-        hidden_size=16,
-        intermediate_size=32,
-        num_hidden_layers=1,
-        num_attention_heads=2,
-        num_key_value_heads=1,
-        head_dim=8,
-        vocab_size=64,
-        sliding_window=4,
-        sliding_window_pattern=2,
-        query_pre_attn_scalar=8,
-    )
-    attn = Attention(cfg, layer_idx=0)
-    from typing import Protocol
-
-    class _KeepableCache(Protocol):
-        keep: int
-
-    brc = BatchRotatingKVCache(max_size=4, left_padding=[0])
-    cast(_KeepableCache, brc).keep = 2
-    validity, blocks = image_attention_metadata(mx.array([[2, 3, 4]]), None, 63)
-    with pytest.raises(ValueError, match="keep=0"):
-        attn(
-            mx.zeros((1, 1, 16)),
-            cache=brc,
-            prompt_mask=validity,
-            image_blocks=blocks,
-        )
-
-
-def test_batch_rotating_kv_cache_extend_and_window_mask() -> None:
-    """Empty BatchRotatingKVCache.extend updates left-padding flag and make_mask respects window."""
-    c0 = BatchRotatingKVCache(8, [0])
-    c1 = BatchRotatingKVCache(8, [3])
-    assert not c0.has_left_padding()
-    assert c1.has_left_padding()
-    c0.extend(c1)
-    assert c0.has_left_padding()
-
-    w = BatchRotatingKVCache(8, [0])
-    k = mx.zeros((1, 1, 5, 4))
-    w.update_and_fetch(k, k)
-    assert w.make_mask(2, window_size=4) != "causal"
-    assert isinstance(w.make_mask(1, window_size=4), mx.array)
 
 
 def test_gemma3_get_input_embeddings_validates_2d_shape_and_decode_skips_host_sync(

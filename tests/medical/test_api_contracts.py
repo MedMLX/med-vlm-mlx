@@ -17,14 +17,13 @@ from PIL import Image
 from med_vlm_mlx import (
     GenerationResult,
     Session,
-    batch_generate,
     chat,
     generate,
     stream_generate,
 )
-from med_vlm_mlx.contracts import JSONObject, ProcessedInputs
+from med_vlm_mlx.contracts import JSONObject, ProcessedInputs, evaluate
 from med_vlm_mlx.generate import dispatch
-from med_vlm_mlx.generate.types import ProcessorLike, StopCriteria
+from med_vlm_mlx.generate.types import StopCriteria
 from med_vlm_mlx.medmlx import (
     MEDGEMMA,
     MEDGEMMA_2,
@@ -36,7 +35,13 @@ from med_vlm_mlx.models.gemma3 import Model as Gemma3Model
 from med_vlm_mlx.models.gemma3 import ModelConfig as Gemma3Config
 from med_vlm_mlx.models.gemma3 import TextConfig as Gemma3TextConfig
 from med_vlm_mlx.models.gemma3 import VisionConfig as Gemma3VisionConfig
-from med_vlm_mlx.models.protocols import require_generation_model
+from med_vlm_mlx.models.protocols import (
+    GenerationConfigLike,
+    GenerationModelLike,
+    require_generation_model,
+)
+from med_vlm_mlx.server import generation as server_generation
+from med_vlm_mlx.server.generation import GenerationArguments, ResponseGenerator
 from med_vlm_mlx.tokenizer_utils import NaiveStreamingDetokenizer
 from med_vlm_mlx.tool_calls import ToolTurn
 from med_vlm_mlx.utils import StoppingCriteria, ThinkingBudgetCriteria
@@ -208,35 +213,6 @@ def test_stopping_criteria_and_eos_tokens_are_call_scoped_across_generate_and_st
     )
     assert after.finish_reason == "length"
     assert after.token_ids == baseline.token_ids
-
-
-def test_batch_generate_rejects_gemma4_and_empty_prompts() -> None:
-    gemma3 = require_generation_model(_tiny_gemma3())
-    processor = _FakeProcessor()
-
-    with pytest.raises(ValueError, match="non-empty list"):
-        batch_generate(gemma3, processor, prompts=[])
-
-    class _FakeGemma4Config:
-        model_type = "gemma4"
-        eos_token_id = None
-
-    class _FakeGemma4Model:
-        config = _FakeGemma4Config()
-        language_model = gemma3.language_model
-
-        def __call__(self, *args: object, **kwargs: object) -> object:
-            raise AssertionError("Should reject gemma4 before running")
-
-        def get_input_embeddings(self, *args: object, **kwargs: object) -> object:
-            raise AssertionError("Should reject gemma4 before running")
-
-    with pytest.raises(ValueError, match="Gemma 3"):
-        batch_generate(
-            require_generation_model(_FakeGemma4Model()),
-            cast(ProcessorLike, processor),
-            prompts=["Describe."],
-        )
 
 
 def test_session_and_chat_support_gemma3_and_reuse_prompt_cache(
@@ -577,3 +553,46 @@ def test_estimate_peak_bytes_returns_none_for_missing_folder(tmp_path: Path) -> 
         estimate_peak_bytes(arguments={"weights_path": missing}, images=(), device={}) is None
     )
     assert estimate_peak_bytes(arguments={}, images=(), device={}) is None
+
+
+def test_server_worker_matches_generate_and_survives_a_failing_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gemma 3 streams one token per chunk; a bad request leaves the queue running."""
+    tiny = _tiny_gemma3()
+    model = require_generation_model(tiny)
+    processor = _FakeProcessor()
+    ids = mx.array([[2, 7, 9]])
+    inputs: ProcessedInputs = {
+        "input_ids": ids,
+        "attention_mask": mx.ones(ids.shape, dtype=mx.bool_),
+    }
+    def load_resources(
+        _path: str,
+    ) -> tuple[GenerationModelLike, _FakeProcessor, GenerationConfigLike]:
+        return model, processor, model.config
+
+    def prepared(*_: object, **__: object) -> ProcessedInputs:
+        return inputs
+
+    monkeypatch.setattr(server_generation, "load_model_resources", load_resources)
+    monkeypatch.setattr(server_generation, "prepare_inputs", prepared)
+    expected = generate(model, processor, "", input_ids=ids, max_tokens=4, temperature=0)
+    # Lazy arrays are tied to this thread's stream; the worker needs their values.
+    evaluate(tiny.parameters(), ids, inputs["attention_mask"])
+
+    worker = ResponseGenerator("tiny")
+    try:
+        args = GenerationArguments(max_tokens=4, temperature=0)
+        with pytest.raises(ValueError, match="fast tokenizers"):
+            worker.generate(
+                "", args=GenerationArguments(max_tokens=4, tool_schema={"type": "object"})
+            )
+        _, good = worker.generate("", args=args)
+        tokens = list(good)
+    finally:
+        worker.stop_and_join()
+
+    assert [token.token for token in tokens] == expected.token_ids
+    assert [token.token_count for token in tokens] == [1] * 4
+    assert [token.finish_reason for token in tokens] == [None, None, None, "length"]

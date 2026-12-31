@@ -1,15 +1,15 @@
-"""Continuous-batching generation worker and request metrics for the HTTP server."""
+"""Generation worker and request metrics for the HTTP server."""
 
 from __future__ import annotations
 
-import gc
 import logging
 import os
 import time
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from contextlib import closing, nullcontext
 from dataclasses import dataclass, field
+from itertools import count
 from queue import Empty as QueueEmpty
 from queue import Queue
 from threading import Event, Lock, Thread
@@ -26,48 +26,34 @@ from med_vlm_mlx.contracts import (
     JSONObject,
     JSONValue,
     ProcessedInputs,
-    ProcessorValue,
-    PromptInputs,
     array_int_list,
-    is_pixel_values,
 )
 from med_vlm_mlx.generate import (
-    DEFAULT_KV_GROUP_SIZE,
     DEFAULT_MAX_TOKENS,
     DEFAULT_PREFILL_STEP_SIZE,
-    DEFAULT_QUANTIZED_KV_START,
-    DEFAULT_REPETITION_CONTEXT_SIZE,
     DEFAULT_SEED,
     DEFAULT_TEMPERATURE,
-    DEFAULT_THINKING_END_TOKEN,
-    DEFAULT_THINKING_START_TOKEN,
     DEFAULT_TOP_P,
-    BatchGenerator,
     stream_generate,
 )
-from med_vlm_mlx.generate.ar import PromptProgress
 from med_vlm_mlx.generate.common import GenerationResult
 from med_vlm_mlx.generate.types import (
     GenerateTextKwargs,
     ProcessorLike,
-    TokenEncoder,
     TokenizerLike,
     resolve_tokenizer,
 )
 from med_vlm_mlx.models.protocols import (
     GenerationConfigLike,
     GenerationModelLike,
-    ModelArgument,
     require_generation_model,
 )
 from med_vlm_mlx.sample_utils import (
     PositionedTargetSampler,
     clamp_temperature,
-    make_logits_processors,
 )
 from med_vlm_mlx.server.runtime import runtime
 from med_vlm_mlx.server.state_types import (
-    ActiveGeneration,
     GenerationEvent,
     MetricsEnvelope,
     MetricsSnapshot,
@@ -75,11 +61,10 @@ from med_vlm_mlx.server.state_types import (
     RequestLogState,
 )
 from med_vlm_mlx.tokenizer_utils import ServerTokenStreamer, make_streaming_detokenizer
+from med_vlm_mlx.tool_calls import required_processor
 from med_vlm_mlx.utils import (
-    ThinkingBudgetCriteria,
     load,
     prepare_inputs,
-    resolve_eos_token_ids,
 )
 
 if TYPE_CHECKING:
@@ -91,34 +76,12 @@ DEFAULT_LOG_PROGRESS_INTERVAL = 10
 DEFAULT_ENABLE_THINKING = False
 METRICS_HISTORY_LIMIT = 100
 METRICS_RECENT_LIMIT = 32
-
-
-class PromptTooLongError(ValueError):
-    """Raised when a request exceeds the configured server context budget."""
-
-
-def _notify_queues(queues: Iterable[Queue[GenerationEvent]], *items: GenerationEvent):
-    # Request queues are unbounded, so put() cannot block or raise.
-    for queue in queues:
-        for item in items:
-            queue.put(item)
+_REQUEST_IDS = count()
 
 
 def get_prefill_step_size():
     """Return the prefill chunk size configured by ``PREFILL_STEP_SIZE``."""
     return int(os.environ.get("PREFILL_STEP_SIZE", str(DEFAULT_PREFILL_STEP_SIZE)))
-
-
-def get_max_num_seqs():
-    """Max sequences allowed in the running batch at once (None = unbounded)."""
-    raw = os.environ.get("MLX_VLM_MAX_NUM_SEQS", "")
-    if not raw:
-        return None
-    try:
-        n = int(raw)
-    except ValueError:
-        return None
-    return n if n > 0 else None
 
 
 def get_server_max_tokens():
@@ -171,25 +134,6 @@ def get_server_thinking_end_token():
     return os.environ.get("MLX_VLM_THINKING_END_TOKEN")
 
 
-def get_quantized_kv_bits():
-    """Return the KV bit width, where zero or unset disables quantization."""
-    kv_bits = float(os.environ.get("KV_BITS", 0))
-    return kv_bits or None
-
-
-def get_kv_group_size():
-    """Return the KV quantization group size from ``KV_GROUP_SIZE``."""
-    return int(os.environ.get("KV_GROUP_SIZE", str(DEFAULT_KV_GROUP_SIZE)))
-
-
-def get_configured_context_limit():
-    """Return the context limit in tokens, preferring the live runtime setting."""
-    if runtime.config.max_kv_size is not None:
-        return runtime.config.max_kv_size or None
-    max_kv_tokens = int(os.environ.get("MAX_KV_SIZE", 0))
-    return max_kv_tokens or None
-
-
 def count_prompt_tokens(raw_inputs: ProcessedInputs) -> int:
     """Count elements in array input IDs, or entries in a list/string.
 
@@ -203,24 +147,6 @@ def count_prompt_tokens(raw_inputs: ProcessedInputs) -> int:
     if isinstance(input_ids, (list, str)):
         return len(input_ids)
     raise TypeError(f"object of type '{type(input_ids).__name__}' has no len()")
-
-
-def _check_configured_context_budget(prompt_tokens: int, max_tokens: int):
-    """Reject a request exceeding the configured KV limit, allowing equality."""
-    context_limit = get_configured_context_limit()
-    requested_tokens = prompt_tokens + max(0, int(max_tokens or 0))
-    if context_limit is not None and requested_tokens > context_limit:
-        raise PromptTooLongError(
-            "Request needs "
-            f"{requested_tokens} context tokens "
-            f"({prompt_tokens} prompt + {max_tokens} max generation), "
-            f"but MAX_KV_SIZE is {context_limit}."
-        )
-
-
-def get_quantized_kv_start():
-    """Return the token offset where KV quantization begins."""
-    return int(os.environ.get("QUANTIZED_KV_START", str(DEFAULT_QUANTIZED_KV_START)))
 
 
 def get_top_logprobs_k():
@@ -321,13 +247,12 @@ class ServerMetricsStore:
             self._decode_time_total_s += float(payload.get("decode_elapsed_s") or 0.0)
             in_flight = self._in_flight
         logger.info(
-            "Request completed: endpoint=%s model=%s stream=%s backend=%s "
+            "Request completed: endpoint=%s model=%s stream=%s "
             "prompt_tokens=%d generated_tokens=%d elapsed=%.3fs "
             "prefill=%.1f tok/s decode=%.1f tok/s finish_reason=%s in_flight=%d",
             payload.get("endpoint"),
             payload.get("model"),
             payload.get("stream"),
-            payload.get("backend"),
             int(payload.get("prompt_tokens") or 0),
             int(payload.get("generated_tokens") or 0),
             float(payload.get("request_elapsed_s") or 0.0),
@@ -438,7 +363,6 @@ def build_metrics_envelope(
     endpoint: str,
     model: str,
     stream: bool,
-    backend: str,
     prompt_tokens: int,
     completion_tokens: int,
     generated_tokens: int,
@@ -478,7 +402,6 @@ def build_metrics_envelope(
         "endpoint": endpoint,
         "model": model,
         "stream": bool(stream),
-        "backend": backend,
         "prompt_tokens": int(prompt_tokens),
         "completion_tokens": int(completion_tokens),
         "generated_tokens": int(generated_tokens),
@@ -509,10 +432,7 @@ def load_model_resources(model_path: str):
     """
     try:
         logger.info("Loading model: %s", model_path)
-        model, processor = load(
-            model_path,
-            max_kv_size=get_configured_context_limit(),
-        )
+        model, processor = load(model_path)
         model = require_generation_model(model)
         config = model.config
         # The registered MLX model and processor expose dynamic child attributes.
@@ -530,7 +450,7 @@ def load_model_resources(model_path: str):
 
 
 # =============================================================================
-# ResponseGenerator - Concurrent Request Handling with Threaded Batching
+# ResponseGenerator - one GPU thread serving queued requests in order
 # =============================================================================
 
 
@@ -555,19 +475,8 @@ class GenerationArguments:
     temperature: float = DEFAULT_TEMPERATURE
     top_p: float = DEFAULT_TOP_P
     top_k: int = 0
-    min_p: float = 0.0
-    top_n_sigma: float = 0.0
-    p_less: bool = False
-    typical_p: float = 1.0
     seed: int | None = None
     logprobs: bool = False
-    repetition_penalty: float | None = None
-    repetition_context_size: int | None = DEFAULT_REPETITION_CONTEXT_SIZE
-    presence_penalty: float | None = None
-    presence_context_size: int | None = DEFAULT_REPETITION_CONTEXT_SIZE
-    frequency_penalty: float | None = None
-    frequency_context_size: int | None = DEFAULT_REPETITION_CONTEXT_SIZE
-    logit_bias: dict[int, float] | None = None
     enable_thinking: bool = DEFAULT_ENABLE_THINKING
     reasoning: bool | None = None
     reasoning_effort: str | None = None
@@ -583,20 +492,6 @@ class GenerationArguments:
         """Clamp the sampling temperature to the supported minimum."""
         self.temperature = clamp_temperature(self.temperature)
 
-    def batch_sampling_key(self) -> tuple[float | int | bool | None, ...]:
-        """Settings shared by the continuous batch sampler and logprob calculation."""
-        return (
-            self.temperature,
-            self.top_p,
-            self.top_k,
-            self.min_p,
-            self.top_n_sigma,
-            self.p_less,
-            self.typical_p,
-            self.seed,
-            self.logprobs,
-        )
-
     def to_generate_kwargs(self) -> GenerateTextKwargs:
         """Convert to kwargs dict for generate()/stream_generate()."""
         kw: GenerateTextKwargs = {
@@ -604,28 +499,10 @@ class GenerationArguments:
             "temperature": self.temperature,
             "top_p": self.top_p,
             "top_k": self.top_k,
-            "min_p": self.min_p,
-            "top_n_sigma": self.top_n_sigma,
-            "p_less": self.p_less,
-            "typical_p": self.typical_p,
             "enable_thinking": self.enable_thinking,
         }
         if self.seed is not None:
             kw["seed"] = self.seed
-        if self.repetition_penalty is not None:
-            kw["repetition_penalty"] = self.repetition_penalty
-        if self.repetition_context_size is not None:
-            kw["repetition_context_size"] = self.repetition_context_size
-        if self.presence_penalty is not None:
-            kw["presence_penalty"] = self.presence_penalty
-        if self.presence_context_size is not None:
-            kw["presence_context_size"] = self.presence_context_size
-        if self.frequency_penalty is not None:
-            kw["frequency_penalty"] = self.frequency_penalty
-        if self.frequency_context_size is not None:
-            kw["frequency_context_size"] = self.frequency_context_size
-        if self.logit_bias is not None:
-            kw["logit_bias"] = self.logit_bias
         if self.thinking_budget is not None:
             kw["thinking_budget"] = self.thinking_budget
         if self.thinking_start_token is not None:
@@ -668,10 +545,11 @@ class QueuedGenerationRequest:
     raw_inputs: ProcessedInputs
     prompt_tokens: int
     args: GenerationArguments
-    thinking_budget_criteria: ThinkingBudgetCriteria | None = None
+    uid: int = field(default_factory=lambda: next(_REQUEST_IDS))
     images: list[ImageSource] | None = None
     request_id: str | None = None
     queued_at: float = field(default_factory=time.perf_counter)
+    cancelled: Event = field(default_factory=Event)
 
 
 @dataclass
@@ -776,12 +654,10 @@ class _TokenIterator:
     def __init__(
         self,
         rqueue: Queue[GenerationEvent],
-        uid: int,
-        cancel_fn: Callable[[int], None],
+        cancel_fn: Callable[[], None],
         queue_timeout: float | None,
     ):
         self._rqueue = rqueue
-        self._uid = uid
         self._cancel_fn = cancel_fn
         self._queue_timeout = queue_timeout
         self._ended = False
@@ -830,7 +706,7 @@ class _TokenIterator:
                 return
             self._closed = True
         if not self._ended:
-            self._cancel_fn(self._uid)
+            self._cancel_fn()
 
     def __del__(self):
         # Mirror generator semantics: implicit close on GC.
@@ -838,40 +714,29 @@ class _TokenIterator:
 
 
 class ResponseGenerator:
-    """
-    Continuous batching for concurrent requests via a single GPU thread.
+    """Serve concurrent requests one at a time from a single GPU thread.
 
-    A dedicated thread owns all GPU work (BatchGenerator). FastAPI async
-    handlers submit requests to a queue and read tokens back from
-    per-request queues. Multiple requests are batched together for
-    higher throughput — same pattern as mlx-lm's server.
+    The thread owns the model and all GPU work. FastAPI handlers submit requests
+    to a queue and read tokens back from per-request queues.
     """
 
     def __init__(
         self,
         model_path: str,
         vision_cache: VisionFeatureCache | None = None,
-        kv_bits: float | None = None,
-        kv_group_size: int = DEFAULT_KV_GROUP_SIZE,
-        quantized_kv_start: int = DEFAULT_QUANTIZED_KV_START,
         top_logprobs_k: int = 0,
         prefill_step_size: int | None = None,
     ):
         """Configure the worker and start the daemon thread that loads the model.
 
-        ``prefill_step_size=None`` defers to ``PREFILL_STEP_SIZE``. Request and
-        cancellation queues, the readiness event and tokenizer lock are shared
-        with the worker thread.
+        ``prefill_step_size=None`` defers to ``PREFILL_STEP_SIZE``. The request
+        queue, readiness event and tokenizer lock are shared with the worker thread.
         """
         self.model_path = model_path
         self.model: GenerationModelLike | None = None
         self.processor: ProcessorLike | TokenizerLike | None = None
         self.config: GenerationConfigLike | None = None
-        self.stop_tokens: set[int] = set()
         self.vision_cache = vision_cache
-        self.kv_bits = kv_bits
-        self.kv_group_size = kv_group_size
-        self.quantized_kv_start = quantized_kv_start
         self.top_logprobs_k = top_logprobs_k
         self.prefill_step_size = (
             get_prefill_step_size()
@@ -880,13 +745,10 @@ class ResponseGenerator:
         )
         self.tokenizer: TokenizerLike | None = None
         self.requests: Queue[QueuedGenerationRequest | None] = Queue()
-        self._deferred_request: QueuedGenerationRequest | None = None
         self._stop = False
         self._requests_lock = Lock()
         self._ready = Event()
         self._load_error: Exception | None = None
-        self._cancelled: set[int] = set()
-        self._cancel_lock = Lock()
         self._tokenizer_lock = Lock()
         self._thread = Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -899,10 +761,10 @@ class ResponseGenerator:
             else int(prefill_step_size)
         )
 
-    def stop_and_join(self, timeout: float = 10.0):
-        """Request worker shutdown and wait up to ``timeout`` seconds.
+    def stop_and_join(self, timeout: float | None = None):
+        """Stop admission and wait for the admitted requests to finish.
 
-        A worker still draining after the timeout continues in the background.
+        A worker still draining after ``timeout`` seconds continues in the background.
         """
         with self._requests_lock:
             if not self._stop:
@@ -929,32 +791,8 @@ class ResponseGenerator:
             raise RuntimeError("Generation worker became ready without model resources")
         return self.model, self.processor, self.config
 
-    def _cancel(self, uid: int):
-        with self._cancel_lock:
-            self._cancelled.add(uid)
-
-    def _drain_cancellations(self) -> set[int]:
-        with self._cancel_lock:
-            pending, self._cancelled = self._cancelled, set()
-            return pending
-
-    def _is_cancelled(self, uid: int) -> bool:
-        with self._cancel_lock:
-            if uid in self._cancelled:
-                self._cancelled.remove(uid)
-                return True
-            return False
-
     def _initialize_model(self):
         model, processor, config = load_model_resources(self.model_path)
-
-        stop_tokens = set(
-            resolve_eos_token_ids(
-                getattr(config, "eos_token_id", None),
-                getattr(processor, "tokenizer", processor),
-            )
-        )
-        stop_tokens.update(getattr(processor, "additional_eos_token_ids", ()))
 
         if os.environ.get("MLX_VLM_DRAFT_MODEL") or os.environ.get(
             "MLX_VLM_DRAFT_KIND"
@@ -966,7 +804,6 @@ class ResponseGenerator:
         self.model = model
         self.processor = processor
         self.config = config
-        self.stop_tokens = stop_tokens
         self.tokenizer = resolve_tokenizer(processor)
 
     def generate(
@@ -987,20 +824,12 @@ class ResponseGenerator:
         rqueue: Queue[GenerationEvent] = Queue()
         request_started_at = time.perf_counter()
 
-        # CPU preprocessing and thinking-token resolution share tokenizer state.
-        # Keep both on the caller side and serialize them so the GPU worker never
-        # races request threads through the mutable fast-tokenizer backend.
+        # Preprocessing runs on the caller side, serialized because request
+        # threads share the mutable fast-tokenizer backend.
         tokenizer_lock = getattr(self, "_tokenizer_lock", None)
         with tokenizer_lock if tokenizer_lock is not None else nullcontext():
             raw_inputs = self.cpu_preprocess(prompt, images, args.resize_shape)
-            request_ids = raw_inputs.get("input_ids")
-            if args.thinking_budget is not None:
-                assert isinstance(request_ids, mx.array)
-            thinking_budget_criteria = self._make_thinking_budget_criteria(
-                args, request_ids
-            )
         prompt_tokens = count_prompt_tokens(raw_inputs)
-        _check_configured_context_budget(prompt_tokens, args.max_tokens)
 
         request_id = f"{id(rqueue):x}"
         queued_request = QueuedGenerationRequest(
@@ -1008,7 +837,6 @@ class ResponseGenerator:
             raw_inputs=raw_inputs,
             prompt_tokens=prompt_tokens,
             args=args,
-            thinking_budget_criteria=thinking_budget_criteria,
             images=images,
             request_id=request_id,
             queued_at=request_started_at,
@@ -1029,7 +857,7 @@ class ResponseGenerator:
         assert isinstance(ctx, GenerationContext)
 
         return ctx, _TokenIterator(
-            rqueue, ctx.uid, self._cancel, get_token_queue_timeout()
+            rqueue, queued_request.cancelled.set, get_token_queue_timeout()
         )
 
     def _enqueue_request(self, request: QueuedGenerationRequest) -> None:
@@ -1077,98 +905,33 @@ class ResponseGenerator:
         return request.request_id
 
     def _log_prefill_started(
-        self, request: QueuedGenerationRequest, *, backend: str
+        self, request: QueuedGenerationRequest
     ) -> RequestLogState:
         request_id = self._request_log_id(request)
-        now = time.perf_counter()
         logger.info(
-            "Prefill started: request=%s backend=%s prompt_tokens=%d " "images=%d",
+            "Prefill started: request=%s prompt_tokens=%d images=%d",
             request_id,
-            backend,
             request.prompt_tokens,
             len(request.images or []),
         )
         return {
             "request_id": request_id,
             "queued_at": request.queued_at,
-            "prefill_started_at": now,
-            "prefill_processed": -1,
             "generated_tokens": 0,
             "decode_started_at": None,
             "last_token_at": None,
         }
 
-    def _log_prefill_progress(
-        self, batch_gen: BatchGenerator, active: dict[int, ActiveGeneration]
-    ) -> None:
-        """Report each chunked-prefill step without changing generation output."""
-        prompt_batch = getattr(batch_gen, "_prompt_batch", None)
-        if prompt_batch is None:
-            return
-        processed_columns = int(
-            getattr(prompt_batch, "_processed_prompt_columns", 0) or 0
-        )
-        remaining = getattr(prompt_batch, "_inputs_embeds", None)
-        remaining_columns = (
-            int(remaining.shape[1])
-            if isinstance(remaining, mx.array) and remaining.ndim >= 2
-            else 0
-        )
-        total_columns = processed_columns + remaining_columns
-        uids = list(getattr(prompt_batch, "uids", []))
-        suffix_lengths = list(getattr(prompt_batch, "_suffix_lens", []))
-        cached_tokens = list(getattr(prompt_batch, "_cached_tokens_per_row", []))
-        left_padding = list(getattr(prompt_batch, "_left_padding_per_row", []))
-        right_padding = getattr(prompt_batch, "_right_pad_per_row", None)
-
-        for index, uid in enumerate(uids):
-            info = active.get(uid)
-            if info is None:
-                continue
-            suffix_len = (
-                int(suffix_lengths[index])
-                if index < len(suffix_lengths)
-                else total_columns
-            )
-            cached = int(cached_tokens[index]) if index < len(cached_tokens) else 0
-            if right_padding is not None:
-                suffix_processed = min(suffix_len, processed_columns)
-            else:
-                pad = int(left_padding[index]) if index < len(left_padding) else 0
-                suffix_processed = min(suffix_len, max(0, processed_columns - pad))
-            processed = cached + suffix_processed
-            total = cached + suffix_len
-            if processed <= int(info.get("prefill_processed", -1)):
-                continue
-            info["prefill_processed"] = processed
-            percent = 100.0 * processed / total if total > 0 else 100.0
-            logger.info(
-                "Prefill progress: request=%s tokens=%d/%d (%.1f%%)",
-                info.get("request_id", uid),
-                processed,
-                total,
-                percent,
-            )
-
     @staticmethod
-    def _log_prefill_completed(
-        uid: int, info: RequestLogState, prompt_response: PromptProgress
-    ) -> None:
-        prompt_tokens = int(getattr(prompt_response, "prompt_tokens", 0) or 0)
-        cached_tokens = int(getattr(prompt_response, "cached_tokens", 0) or 0)
-        prompt_tps = float(getattr(prompt_response, "prompt_tps", 0.0) or 0.0)
-        prompt_time = float(getattr(prompt_response, "prompt_time", 0.0) or 0.0)
-        if prompt_time <= 0 and prompt_tps > 0:
-            prompt_time = prompt_tokens / prompt_tps
-        info["prefill_processed"] = prompt_tokens
+    def _log_prefill_completed(info: RequestLogState, chunk: GenerationResult) -> None:
         logger.info(
             "Prefill completed: request=%s prompt_tokens=%d cached_tokens=%d "
             "elapsed=%.3fs rate=%.1f tok/s",
-            info.get("request_id", uid),
-            prompt_tokens,
-            cached_tokens,
-            prompt_time,
-            prompt_tps,
+            info.get("request_id"),
+            chunk.prompt_tokens,
+            chunk.cached_tokens,
+            chunk.prompt_tokens / chunk.prompt_tps if chunk.prompt_tps > 0 else 0.0,
+            chunk.prompt_tps,
         )
 
     @staticmethod
@@ -1263,173 +1026,7 @@ class ResponseGenerator:
             top_p=args.top_p,
             top_k=args.top_k,
             seed=DEFAULT_SEED if args.seed is None else args.seed,
-            min_p=args.min_p,
-            top_n_sigma=args.top_n_sigma,
-            p_less=args.p_less,
-            typical_p=args.typical_p,
         )
-
-    def _make_logits_processors(
-        self, args: GenerationArguments, input_ids: mx.array | None = None
-    ) -> list[Callable[[mx.array, mx.array], mx.array]]:
-        processors = make_logits_processors(
-            args.logit_bias,
-            args.repetition_penalty,
-            args.repetition_context_size,
-            args.presence_penalty,
-            args.presence_context_size,
-            args.frequency_penalty,
-            args.frequency_context_size,
-        )
-        return processors
-
-    def _thinking_token_ids(self, args: GenerationArguments) -> tuple[int, int]:
-        assert self.tokenizer is not None
-        tokenizer = self.tokenizer
-        if not isinstance(tokenizer, TokenEncoder):
-            raise TypeError("Thinking token detection requires a text encoder")
-        thinking_start_token = args.thinking_start_token or DEFAULT_THINKING_START_TOKEN
-        thinking_end_token = args.thinking_end_token or DEFAULT_THINKING_END_TOKEN
-        thinking_start_token_id = tokenizer.encode(
-            thinking_start_token, add_special_tokens=False
-        )[-1]
-        thinking_end_token_id = tokenizer.encode(
-            thinking_end_token, add_special_tokens=False
-        )[-1]
-        return thinking_start_token_id, thinking_end_token_id
-
-    def _prompt_has_open_thinking(
-        self, args: GenerationArguments, input_ids: mx.array
-    ) -> bool:
-        if not args.enable_thinking:
-            return False
-        thinking_start_token_id, thinking_end_token_id = self._thinking_token_ids(args)
-        tokens = array_int_list(input_ids.flatten())
-        try:
-            last_start = len(tokens) - 1 - tokens[::-1].index(thinking_start_token_id)
-        except ValueError:
-            return False
-        try:
-            last_end = len(tokens) - 1 - tokens[::-1].index(thinking_end_token_id)
-        except ValueError:
-            last_end = -1
-        return last_start > last_end
-
-    def _make_thinking_budget_criteria(
-        self, args: GenerationArguments, input_ids: ProcessorValue
-    ) -> ThinkingBudgetCriteria | None:
-        if args.thinking_budget is None:
-            return None
-        assert isinstance(input_ids, mx.array)
-        tokenizer = self.tokenizer
-        if not isinstance(tokenizer, TokenEncoder):
-            raise TypeError("Thinking budgets require a tokenizer encode method")
-        thinking_start_token = args.thinking_start_token or DEFAULT_THINKING_START_TOKEN
-        thinking_end_token = args.thinking_end_token or DEFAULT_THINKING_END_TOKEN
-        prompt_preopens_thinking = self._prompt_has_open_thinking(args, input_ids)
-        return ThinkingBudgetCriteria(
-            tokenizer=tokenizer,
-            thinking_budget=args.thinking_budget,
-            thinking_end_token=thinking_end_token,
-            thinking_start_token=thinking_start_token,
-            enable_thinking=args.enable_thinking,
-            prompt_preopens_thinking=prompt_preopens_thinking,
-        )
-
-    def _gpu_embed(
-        self,
-        raw_inputs: ProcessedInputs,
-        images: list[ImageSource] | None = None,
-    ) -> tuple[mx.array, PromptInputs]:
-        """GPU-only: run vision encoder if needed. Must run on GPU thread."""
-        assert self.model is not None
-        input_ids = raw_inputs.get("input_ids")
-        pixel_values = raw_inputs.get("pixel_values")
-        mask = raw_inputs.get("attention_mask")
-        assert isinstance(input_ids, mx.array)
-        assert mask is None or isinstance(mask, mx.array)
-        assert is_pixel_values(pixel_values)
-        data_kwargs: dict[str, ModelArgument] = {
-            k: v
-            for k, v in raw_inputs.items()
-            if k not in ["input_ids", "pixel_values", "attention_mask"]
-        }
-        # Pass vision cache for image feature caching
-        if (
-            pixel_values is not None
-            and self.vision_cache is not None
-            and images is not None
-        ):
-            data_kwargs["vision_cache"] = self.vision_cache
-
-        # Always call get_input_embeddings — BatchGenerator requires inputs_embeds
-        embed = self.model.get_input_embeddings(
-            input_ids, pixel_values, mask=mask, **data_kwargs
-        )
-        # Remove cache kwargs before passing to BatchGenerator
-        data_kwargs.pop("vision_cache", None)
-        gen_kwargs: PromptInputs = {
-            **data_kwargs,
-            **{k: v for k, v in embed.to_dict().items() if v is not None},
-        }
-        return input_ids, gen_kwargs
-
-    def _collect_pending_requests(
-        self,
-        *,
-        active: bool,
-        capacity: int | None = None,
-        idle_timeout: float = 0.1,
-        coalesce_s: float = 0.0,
-        sampling_key: tuple[float | int | bool | None, ...] | None = None,
-    ):
-        """Collect the first queued request, then drain immediately available peers.
-
-        When ``capacity`` is set, admit at most ``capacity`` new requests and leave
-        the rest queued (backpressure), so the running batch never exceeds
-        ``--max-num-seqs`` concurrent sequences.
-        """
-        pending: list[QueuedGenerationRequest] = []
-        should_stop = False
-
-        def append_item(item: QueuedGenerationRequest | None):
-            nonlocal should_stop, sampling_key
-            if item is None:
-                if self._stop and not pending:
-                    should_stop = True
-                return
-            key = item.args.batch_sampling_key()
-            if sampling_key is not None and key != sampling_key:
-                self._deferred_request = item
-                return
-            sampling_key = key
-            pending.append(item)
-
-        def _has_room():
-            return capacity is None or len(pending) < capacity
-
-        try:
-            if self._deferred_request is not None and _has_room():
-                item, self._deferred_request = self._deferred_request, None
-                append_item(item)
-            elif active:
-                if _has_room():
-                    append_item(self.requests.get_nowait())
-            else:
-                append_item(self.requests.get(timeout=idle_timeout))
-        except QueueEmpty:
-            pass
-
-        if pending and coalesce_s > 0:
-            time.sleep(coalesce_s)
-
-        while not should_stop and self._deferred_request is None and _has_room():
-            try:
-                append_item(self.requests.get_nowait())
-            except QueueEmpty:
-                break
-
-        return pending, should_stop
 
     def _run(self):
         try:
@@ -1437,87 +1034,12 @@ class ResponseGenerator:
         finally:
             clear_mlx_streams()
 
-    def _run_gemma4(
-        self, model: GenerationModelLike, processor: ProcessorLike | TokenizerLike
-    ) -> None:
-        """Run each request on the resident GPU thread with the Gemma 4 prefill policy."""
-        from med_vlm_mlx.tool_calls import required_processor
-
-        while (request := self.requests.get()) is not None:
-            uid = id(request)
-            try:
-                if self._stop:
-                    request.rqueue.put(RuntimeError("Generation worker is shutting down"))
-                    continue
-                if self._is_cancelled(uid):
-                    continue
-                opts = request.args.to_generate_kwargs()
-                opts.update(cast(GenerateTextKwargs, cast(object, request.raw_inputs)))
-                opts["mask"] = cast(mx.array, request.raw_inputs.get("attention_mask"))
-                opts["skip_special_tokens"] = request.args.skip_special_tokens
-                opts["prefill_step_size"] = self._effective_prefill_step_size()
-                opts["kv_bits"] = self.kv_bits
-                opts["kv_group_size"] = self.kv_group_size
-                opts["quantized_kv_start"] = self.quantized_kv_start
-                opts["vision_cache"] = self.vision_cache
-                if request.args.tool_schema is not None:
-                    opts["logits_processors"] = [
-                        required_processor(self.tokenizer, request.args.tool_schema)
-                    ]
-                request.rqueue.put(GenerationContext(uid, request.prompt_tokens))
-                previous = 0
-                with closing(stream_generate(model, processor, "", **opts)) as chunks:
-                    for chunk in chunks:
-                        if self._stop or self._is_cancelled(uid):
-                            break
-                        if chunk.token is None:
-                            request.rqueue.put(
-                                StreamingToken(
-                                    chunk.text,
-                                    0,
-                                    None,
-                                    chunk.finish_reason,
-                                    peak_memory=chunk.peak_memory,
-                                    prompt_tps=chunk.prompt_tps,
-                                    generation_tps=chunk.generation_tps,
-                                    top_logprobs=None,
-                                    token_count=0,
-                                )
-                            )
-                            continue
-                        count = chunk.generation_tokens - previous
-                        previous = chunk.generation_tokens
-                        token = int(chunk.token)
-                        score = None
-                        top = None
-                        if request.args.logprobs and chunk.logprobs is not None:
-                            scores = mx.array(chunk.logprobs).flatten()
-                            score = float(scores[token])
-                            indices = array_int_list(
-                                mx.argsort(-scores)[: self.top_logprobs_k]
-                            )
-                            top = [(i, float(scores[i])) for i in indices]
-                        request.rqueue.put(
-                            StreamingToken(
-                                chunk.text,
-                                token,
-                                score,
-                                chunk.finish_reason,
-                                peak_memory=chunk.peak_memory,
-                                prompt_tps=chunk.prompt_tps,
-                                generation_tps=chunk.generation_tps,
-                                top_logprobs=top,
-                                token_count=count,
-                            )
-                        )
-            except Exception as exc:
-                logger.exception("Error in Gemma 4 generation request: %s", exc)
-                request.rqueue.put(exc)
-            finally:
-                request.rqueue.put(None)
-
     def _run_impl(self):
-        """Single GPU thread: owns BatchGenerator, runs tight next() loop."""
+        """Load the model, then serve queued requests in order until shutdown.
+
+        ``stop_and_join`` queues the ``None`` sentinel behind every admitted
+        request, so those requests finish before the thread exits.
+        """
         try:
             self._initialize_model()
         except Exception as e:
@@ -1527,240 +1049,105 @@ class ResponseGenerator:
             return
 
         self._ready.set()
-        assert self.model is not None
-        assert self.processor is not None
+        while (request := self.requests.get()) is not None:
+            self._serve(request)
 
-        if self.model.config.model_type == "gemma4":
-            self._run_gemma4(self.model, self.processor)
-            return
-        generation_stream = mx.default_stream(mx.default_device())
-
-        batch_gen = None
-        # uid -> {rqueue, tokens, gen_kwargs}
-        active: dict[int, ActiveGeneration] = {}
-        sampling_key: tuple[float | int | bool | None, ...] | None = None
-        max_num_seqs = get_max_num_seqs()
-
-        while not (
-            self._stop
-            and not active
-            and self.requests.empty()
-            and self._deferred_request is None
-        ):
-            new_items: list[QueuedGenerationRequest] = []
-            try:
-                # Poll the request queue — non-blocking when generating, short
-                # blocking wait when idle so we don't spin.
-                active_batch = bool(active)
-                if not active_batch:
-                    sampling_key = None
-                capacity = (
-                    None if max_num_seqs is None else max(0, max_num_seqs - len(active))
+    def _serve(self, request: QueuedGenerationRequest) -> None:
+        """Generate one request, ending its queue with ``None`` however it ends."""
+        model, processor = self.model, self.processor
+        assert model is not None
+        assert processor is not None
+        uid = request.uid
+        try:
+            args = request.args
+            info = self._log_prefill_started(request)
+            opts = args.to_generate_kwargs()
+            opts.update(cast(GenerateTextKwargs, cast(object, request.raw_inputs)))
+            opts.pop("attention_mask", None)
+            opts["mask"] = cast(mx.array, request.raw_inputs.get("attention_mask"))
+            opts["skip_special_tokens"] = args.skip_special_tokens
+            opts["prefill_step_size"] = self._effective_prefill_step_size()
+            opts["vision_cache"] = self.vision_cache
+            if args.tool_schema is not None:
+                opts["logits_processors"] = [
+                    required_processor(self.tokenizer, args.tool_schema)
+                ]
+            # MedGemma 1/1.5 streams one delta per token, keeps special tokens,
+            # and draws from a position-keyed stream that defaults to DEFAULT_SEED.
+            streamer = None
+            if model.config.model_type == "gemma3":
+                streamer = ServerTokenStreamer(
+                    self.tokenizer, make_streaming_detokenizer(processor)
                 )
-                new_items, should_stop = self._collect_pending_requests(
-                    active=active_batch,
-                    capacity=capacity,
-                    sampling_key=sampling_key,
-                )
-                if should_stop and not active:
-                    break
-
-                # Drop abandoned requests before doing more work.
-                cancelled = self._drain_cancellations()
-                if cancelled and batch_gen is not None:
-                    for uid in cancelled:
-                        if uid in active:
-                            batch_gen.remove(uid)
-                            info = active.pop(uid)
-                            logger.info(
-                                "Generation cancelled: request=%s generated_tokens=%d",
-                                info.get("request_id", uid),
-                                int(info.get("generated_tokens", 0) or 0),
-                            )
-                            info["rqueue"].put(None)
-
-                if new_items and batch_gen is not None and not active and not batch_gen.has_work:
-                    batch_gen.close()
-                    batch_gen = None
-
-                for request in new_items:
-                    rqueue = request.rqueue
-                    raw_inputs = request.raw_inputs
-                    prompt_tokens = request.prompt_tokens
-                    args = request.args
-                    images = request.images
-                    log_state = self._log_prefill_started(
-                        request, backend="continuous_batching"
+                opts["skip_special_tokens"] = False
+                if (sampler := self._make_sampler(args)) is not None:
+                    opts["sampler"] = sampler
+            request.rqueue.put(GenerationContext(uid, request.prompt_tokens))
+            previous = 0
+            with closing(stream_generate(model, processor, "", **opts)) as chunks:
+                for chunk in chunks:
+                    if request.cancelled.is_set():
+                        logger.info(
+                            "Generation cancelled: request=%s generated_tokens=%d",
+                            info.get("request_id", uid),
+                            previous,
+                        )
+                        break
+                    if previous == 0:
+                        self._log_prefill_completed(info, chunk)
+                    # A chunk without a token reports an empty generation.
+                    token_count = (
+                        0 if chunk.token is None else chunk.generation_tokens - previous
                     )
-                    if batch_gen is None:
-                        sampling_key = args.batch_sampling_key()
-                        batch_gen = BatchGenerator(
-                            self.model.language_model,
-                            self.processor,
-                            stop_tokens=self.stop_tokens,
-                            sampler=self._make_sampler(args),
-                            kv_bits=self.kv_bits,
-                            kv_group_size=self.kv_group_size,
-                            quantized_kv_start=self.quantized_kv_start,
-                            compute_logprobs=bool(args.logprobs),
-                            top_logprobs_k=self.top_logprobs_k if args.logprobs else 0,
-                            stream=generation_stream,
-                            greedy_sampling=args.temperature == 0,
-                            prefill_step_size=self._effective_prefill_step_size(),
+                    previous = chunk.generation_tokens
+                    token = chunk.token if chunk.token is not None else 0
+                    finish_reason = chunk.finish_reason
+                    text = chunk.text
+                    if streamer is not None and chunk.token is not None:
+                        # The token that exhausts the budget carries the reason.
+                        if chunk.generation_tokens == args.max_tokens:
+                            finish_reason = finish_reason or "length"
+                        text = streamer.advance(token, finish_reason)
+                    score = None
+                    top = None
+                    if args.logprobs and chunk.logprobs is not None:
+                        scores = mx.array(chunk.logprobs).flatten()
+                        score = float(scores[token])
+                        # Each model keeps its established order for tied alternatives.
+                        order = (
+                            mx.argsort(scores)[::-1]
+                            if streamer is not None
+                            else mx.argsort(-scores)
                         )
-
-                    # Vision encoder runs on the GPU thread; text tokenization
-                    # already happened on the caller thread.
-                    input_ids, gen_kwargs = self._gpu_embed(raw_inputs, images)
-                    has_embeds = bool(gen_kwargs.get("inputs_embeds") is not None)
-                    # Drain pending text-only prompts before inserting an
-                    # embed-bearing request — multi-row PromptProcessingBatch
-                    # admission expects all rows to carry inputs_embeds.
-                    if has_embeds and any(
-                        not (s[3] and s[3].get("inputs_embeds") is not None)
-                        for s in batch_gen.unprocessed_prompts
-                    ):
-                        self._flush(batch_gen, active)
-
-                    try:
-                        thinking_budget_criteria = request.thinking_budget_criteria
-                        (uid,) = batch_gen.insert(
-                            [array_int_list(input_ids.squeeze(0))],
-                            max_tokens=args.max_tokens,
-                            prompt_kwargs=[gen_kwargs],
-                            logits_processors=[
-                                self._make_logits_processors(args, input_ids)
-                            ],
-                            thinking_budget_criteria=[thinking_budget_criteria],
+                        indices = array_int_list(order[: self.top_logprobs_k])
+                        top = [(i, float(scores[i])) for i in indices]
+                    emitted_at = self._log_decode_progress(
+                        uid,
+                        info,
+                        token=token,
+                        text=text,
+                        finish_reason=finish_reason,
+                        token_count=token_count,
+                    )
+                    request.rqueue.put(
+                        StreamingToken(
+                            text,
+                            token,
+                            score,
+                            finish_reason,
+                            peak_memory=chunk.peak_memory,
+                            prompt_tps=chunk.prompt_tps,
+                            generation_tps=chunk.generation_tps,
+                            top_logprobs=top,
+                            cached_tokens=chunk.cached_tokens,
+                            token_count=token_count,
+                            emitted_at=emitted_at,
                         )
-                    except Exception as e:
-                        rqueue.put(e)
-                        continue
-
-                    rqueue.put(GenerationContext(uid=uid, prompt_tokens=prompt_tokens))
-                    active[uid] = {
-                        "rqueue": rqueue,
-                        "streamer": ServerTokenStreamer(
-                            self.tokenizer,
-                            make_streaming_detokenizer(self.processor),
-                        ),
-                        "gen_kwargs": gen_kwargs if has_embeds else None,
-                        "prompt_tps": None,
-                        "cached_tokens": 0,
-                        **log_state,
-                    }
-
-                if not active or batch_gen is None:
-                    continue
-
-                self._step(batch_gen, active)
-
-            except Exception as e:
-                logger.exception("Error in generation thread")
-                error_queues = {
-                    id(info["rqueue"]): info["rqueue"] for info in active.values()
-                }
-                error_queues.update(
-                    {id(request.rqueue): request.rqueue for request in new_items}
-                )
-                _notify_queues(error_queues.values(), e, None)
-                active.clear()
-                if batch_gen is not None:
-                    batch_gen.close()
-                    batch_gen = None
-                mx.clear_cache()
-                gc.collect()
-
-        if batch_gen is not None and callable(getattr(batch_gen, "close", None)):
-            batch_gen.close()
-
-    def _step(
-        self,
-        batch_gen: BatchGenerator,
-        active: dict[int, ActiveGeneration],
-        gen_kwargs: PromptInputs | None = None,
-    ):
-        """One batch generation step: prefill + decode."""
-        kwargs = gen_kwargs or {}
-        prompt_responses, responses = batch_gen.next(**kwargs)
-        self._log_prefill_progress(batch_gen, active)
-        for prompt_response in prompt_responses:
-            if prompt_response.uid in active:
-                info = active[prompt_response.uid]
-                info["prompt_tps"] = prompt_response.prompt_tps
-                info["cached_tokens"] = getattr(prompt_response, "cached_tokens", 0)
-                self._log_prefill_completed(prompt_response.uid, info, prompt_response)
-        if not responses:
-            return
-
-        for r in responses:
-            if r.uid not in active:
-                continue
-
-            info = active[r.uid]
-            rqueue = info["rqueue"]
-
-            tok = r.token
-            token_count = 0 if tok is None else 1
-            if tok is None:
-                text = info["streamer"].finalize()
-                tok = 0
-            else:
-                text = self._stream_text(info, tok, r.finish_reason)
-
-            lp = r.token_logprob
-
-            emitted_at = self._log_decode_progress(
-                r.uid,
-                info,
-                token=tok,
-                text=text,
-                finish_reason=r.finish_reason,
-                token_count=token_count,
-            )
-
-            rqueue.put(
-                StreamingToken(
-                    text=text,
-                    token=tok,
-                    logprobs=lp,
-                    finish_reason=r.finish_reason,
-                    peak_memory=mx.get_peak_memory() / 1e9 if r.finish_reason else 0,
-                    prompt_tps=info.get("prompt_tps"),
-                    top_logprobs=getattr(r, "top_logprobs", None),
-                    cached_tokens=info.get("cached_tokens", 0),
-                    token_count=token_count,
-                    emitted_at=emitted_at,
-                )
-            )
-
-            if r.finish_reason is not None:
-                rqueue.put(None)
-                del active[r.uid]
-
-    def _stream_text(
-        self, info: ActiveGeneration, token: int, finish_reason: str | None
-    ) -> str:
-        """Convert one generated token into a streaming text segment."""
-        return info["streamer"].advance(token, finish_reason)
-
-    def _flush(self, batch_gen: BatchGenerator, active: dict[int, ActiveGeneration]):
-        """Drain all pending text-only prompts before inserting an image request."""
-        while batch_gen.has_pending_prompts:
-            self._step(batch_gen, active)
-
-    def validate_context_budget(
-        self,
-        prompt: str,
-        images: list[ImageSource] | None = None,
-        args: GenerationArguments | None = None,
-    ):
-        """Validate request size before opening a streaming response."""
-        if get_configured_context_limit() is None:
-            return
-        self.wait_until_ready()
-        args = args or GenerationArguments(max_tokens=get_server_max_tokens())
-        raw_inputs = self.cpu_preprocess(prompt, images, args.resize_shape)
-        _check_configured_context_budget(
-            count_prompt_tokens(raw_inputs), args.max_tokens
-        )
+                    )
+                    if finish_reason is not None:
+                        break
+        except Exception as exc:
+            logger.exception("Error in generation request: %s", exc)
+            request.rqueue.put(exc)
+        finally:
+            request.rqueue.put(None)

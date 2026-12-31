@@ -7,19 +7,14 @@ import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from threading import local
-from typing import Protocol, cast, runtime_checkable
+from typing import Protocol, cast
 
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_reduce
 
 from med_vlm_mlx.contracts import CacheComponent, CacheEntry, ModelArgument
-from med_vlm_mlx.kv_quant import kv_quant_config
-from med_vlm_mlx.models.cache import RotatingKVCache
 from med_vlm_mlx.models.protocols import GenerationModelLike, LanguageModelLike
-
-DEFAULT_KV_GROUP_SIZE = 64
-DEFAULT_QUANTIZED_KV_START = 5000
 
 logger = logging.getLogger("med_vlm_mlx.generate")
 
@@ -27,11 +22,7 @@ DEFAULT_MAX_TOKENS = 2048
 DEFAULT_TEMPERATURE = 0.0
 DEFAULT_TOP_P = 1.0
 DEFAULT_TOP_K = 0
-DEFAULT_MIN_P = 0.0
-DEFAULT_REPETITION_CONTEXT_SIZE = 20
 DEFAULT_PREFILL_STEP_SIZE = 2048
-DEFAULT_COMPLETION_BATCH_SIZE = 32
-DEFAULT_PREFILL_BATCH_SIZE = 8
 
 # A stream on the default device just for generation
 _streams = local()
@@ -104,13 +95,6 @@ def plan_prefill_chunks(
     return sizes
 
 
-@runtime_checkable
-class _QuantizableCache(Protocol):
-    offset: int
-
-    def to_quantized(self, *, group_size: int, bits: int) -> CacheEntry: ...
-
-
 def _policy_enabled(policy: object) -> bool:
     return bool(getattr(policy, "enabled", policy))
 
@@ -175,38 +159,6 @@ def chunked_prefill_enabled(
             )
 
     return not any(getattr(candidate, "no_chunked_prefill", False) for candidate in candidates)
-
-
-def maybe_quantize_kv_cache(
-    prompt_cache: list[CacheEntry],
-    quantized_kv_start: int,
-    kv_group_size: int,
-    kv_bits: float | None,
-):
-    """Quantize eligible cache entries in place for single-stream generation.
-
-    ``kv_bits=None`` leaves the cache unchanged. Every layer exposing
-    ``to_quantized`` converts to uniform quantization once its offset reaches
-    ``quantized_kv_start``; fractional ``kv_bits`` raise. Gemma3 sliding-window
-    layers keep their rotating caches unquantized, as in batch generation and
-    upstream MLX-VLM's other KV schemes, because rotating caches have no
-    quantized layout.
-    """
-    config = kv_quant_config(kv_bits, kv_group_size)
-    if config is None:
-        return
-
-    for index, layer_cache in enumerate(prompt_cache):
-        if isinstance(layer_cache, RotatingKVCache):
-            continue
-        if hasattr(layer_cache, "to_quantized"):
-            if not isinstance(layer_cache, _QuantizableCache):
-                raise TypeError("A quantizable cache must expose an integer offset")
-            if layer_cache.offset >= quantized_kv_start:
-                prompt_cache[index] = layer_cache.to_quantized(
-                    group_size=config["group_size"],
-                    bits=config["bits"],
-                )
 
 
 @contextlib.contextmanager

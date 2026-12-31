@@ -21,7 +21,6 @@ from med_vlm_mlx.utils import (
     save_config,
     save_weights,
     skip_multimodal_module,
-    upload_to_hub,
 )
 
 
@@ -181,7 +180,6 @@ def _save_conversion(
     processor: _SavableProcessor,
     config: JSONObject,
     hf_path: str,
-    upload_repo: str | None,
 ) -> None:
     """Write converted parameters and processor sidecars to one output directory."""
     save_weights(output_path, model, donate_weights=True)
@@ -210,9 +208,6 @@ def _save_conversion(
     hf_repo = None if Path(hf_path).exists() else hf_path
     create_model_card(output_path, hf_repo)
 
-    if upload_repo is not None:
-        upload_to_hub(str(output_path), upload_repo)
-
 
 def convert(
     hf_path: str,
@@ -222,7 +217,6 @@ def convert(
     q_bits: int | None = 4,
     q_mode: str = "affine",
     dtype: str | None = None,
-    upload_repo: str | None = None,
     revision: str | None = None,
     dequantize: bool = False,
     quant_predicate: str | None = None,
@@ -246,7 +240,6 @@ def convert(
             ``mxfp8`` on the command line).
         dtype: Cast floating parameters to this dtype; defaults to the
             checkpoint's declared dtype.
-        upload_repo: Hugging Face repository to upload the result to.
         revision: Hub revision when ``hf_path`` is a Hub ID.
         dequantize: Dequantize supported MLX quantized layers. The saved
             configuration retains its original quantization metadata.
@@ -307,7 +300,7 @@ def convert(
         target = dequantize_model(target)
 
     _save_conversion(
-        model_path, Path(mlx_path), target, processor, config, hf_path, upload_repo
+        model_path, Path(mlx_path), target, processor, config, hf_path
     )
 
 
@@ -374,12 +367,6 @@ def configure_parser() -> argparse.ArgumentParser:
         choices=QUANT_RECIPES,
         type=str,
         required=False,
-    )
-    parser.add_argument(
-        "--upload-repo",
-        help="The Hugging Face repo to upload the model to.",
-        type=str,
-        default=None,
     )
     parser.add_argument(
         "-d",

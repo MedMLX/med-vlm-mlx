@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-from queue import Queue
 from typing import TYPE_CHECKING, TypedDict
 
-from med_vlm_mlx.contracts import PromptInputs
 from med_vlm_mlx.generate.types import ProcessorLike, TokenizerLike
-from med_vlm_mlx.tokenizer_utils import ServerTokenStreamer
 
 if TYPE_CHECKING:
     from med_vlm_mlx.models.protocols import GenerationConfigLike, GenerationModelLike
@@ -40,27 +37,10 @@ class RequestLogState(TypedDict, total=False):
 
     request_id: str
     queued_at: float
-    prefill_started_at: float
-    prefill_processed: int
     generated_tokens: int
     decode_started_at: float | None
     last_token_at: float | None
     decode_first_chunk_tokens: int
-
-
-class ActiveGeneration(RequestLogState):
-    """Worker-side state of one active streamed generation.
-
-    ``rqueue`` carries generation events from the worker thread; ``streamer``
-    converts tokens to text deltas and ``gen_kwargs`` holds the prepared prompt
-    inputs until prefill completes.
-    """
-
-    rqueue: Queue[GenerationEvent]
-    streamer: ServerTokenStreamer
-    gen_kwargs: PromptInputs | None
-    prompt_tps: float | None
-    cached_tokens: int
 
 
 class MetricsEnvelope(TypedDict, total=False):
@@ -75,7 +55,6 @@ class MetricsEnvelope(TypedDict, total=False):
     endpoint: str
     model: str
     stream: bool
-    backend: str
     prompt_tokens: int
     completion_tokens: int
     generated_tokens: int

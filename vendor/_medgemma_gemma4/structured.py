@@ -74,9 +74,6 @@ class LLGuidanceLogitsProcessor:
         self.bitmask: np.ndarray[tuple[int, ...], np.dtype[np.int32]] | None = None
         self.bitmask_mx: mx.array | None = None
 
-    def clone(self) -> "LLGuidanceLogitsProcessor":
-        return LLGuidanceLogitsProcessor(self.grammar, self.llg_tokenizer)
-
     def reset(self) -> None:
         self.is_first_token = True
         self.ll_matchers = None
@@ -114,18 +111,6 @@ class LLGuidanceLogitsProcessor:
 
     def _apply_bitmask(self, logits: mx.array) -> mx.array:
         return _apply_llguidance_mask(logits, self._fill_next_token_mask())
-
-    def process_last_token(self, last_token: int, logits: mx.array) -> mx.array:
-        if logits.ndim == 1:
-            return self.process_last_token(last_token, mx.expand_dims(logits, 0))[0]
-
-        if self.is_first_token:
-            self._setup(logits.shape[0])
-            self.is_first_token = False
-        else:
-            self._consume_tokens([last_token])
-
-        return self._apply_bitmask(logits)
 
     def __call__(self, input_ids: mx.array, logits: mx.array) -> mx.array:
         if input_ids.ndim == 1 and logits.ndim == 2 and logits.shape[0] == 1:

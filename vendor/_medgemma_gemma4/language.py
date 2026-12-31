@@ -16,8 +16,6 @@ from med_vlm_mlx.models.base import (
     scaled_dot_product_attention,
 )
 from med_vlm_mlx.models.cache import (
-    BatchKVCache,
-    BatchRotatingKVCache,
     KVCache,
     RotatingKVCache,
 )
@@ -265,7 +263,7 @@ class Attention(nn.Module):
         self,
         x: mx.array,
         mask: mx.array | str | None = None,
-        cache: KVCache | RotatingKVCache | BatchKVCache | BatchRotatingKVCache | None = None,
+        cache: KVCache | RotatingKVCache | None = None,
         shared_kv: tuple[mx.array, mx.array] | None = None,
         offset: int | mx.array | None = None,
     ) -> tuple[mx.array, tuple[mx.array, mx.array], int | mx.array]:
@@ -312,7 +310,6 @@ class Attention(nn.Module):
             queries,
             keys,
             values,
-            cache=cache,
             scale=self.scale,
             mask=mask,
             window_size=window_size,
@@ -389,7 +386,7 @@ class DecoderLayer(nn.Module):
         self,
         x: mx.array,
         mask: mx.array | str | None = None,
-        cache: KVCache | RotatingKVCache | BatchKVCache | BatchRotatingKVCache | None = None,
+        cache: KVCache | RotatingKVCache | None = None,
         per_layer_input: mx.array | None = None,
         shared_kv: tuple[mx.array, mx.array] | None = None,
         offset: int | mx.array | None = None,
@@ -599,7 +596,7 @@ class Gemma4TextModel(nn.Module):
     def _make_masks(
         self,
         h: mx.array,
-        cache: Sequence[KVCache | RotatingKVCache | BatchKVCache | BatchRotatingKVCache | None],
+        cache: Sequence[KVCache | RotatingKVCache | None],
         mm_token_type_ids: mx.array | None = None,
     ) -> list[mx.array | str | None]:
         """Create attention masks, deduplicated by layer type."""
@@ -628,27 +625,13 @@ class Gemma4TextModel(nn.Module):
                 if layer.layer_type == "full_attention":
                     # Full attention can use MLX's causal mask even when
                     # prefilling against an existing KV prefix. Only materialize
-                    # a mask for batch left-padding or the Gemma 4 vision
-                    # bidirectional overlay.
-                    return_array = (
-                        use_bidirectional_vision
-                        or getattr(c, "left_padding", None) is not None
-                    )
+                    # a mask for the Gemma 4 vision bidirectional overlay.
+                    return_array = use_bidirectional_vision
                     mask["full_attention"] = create_attention_mask(
                         h, c, return_array=return_array
                     )
                 elif layer.layer_type == "sliding_attention":
-                    if (
-                        not use_bidirectional_vision
-                        and h.shape[1] > 1
-                        and (
-                            c is None
-                            or (
-                                isinstance(c, (KVCache, RotatingKVCache))
-                                and getattr(c, "keep", 0) == 0
-                            )
-                        )
-                    ):
+                    if not use_bidirectional_vision and h.shape[1] > 1:
                         # Multi-token temporal caches apply the sliding window
                         # natively in SDPA without materializing an [1,1,L,L] mask.
                         mask["sliding_attention"] = "causal"
@@ -694,7 +677,7 @@ class Gemma4TextModel(nn.Module):
         mask: mx.array | None = None,
         cache: (
             Sequence[
-                KVCache | RotatingKVCache | BatchKVCache | BatchRotatingKVCache | None
+                KVCache | RotatingKVCache | None
             ]
             | None
         ) = None,
@@ -734,7 +717,7 @@ class Gemma4TextModel(nn.Module):
 
         # Build cache + masks
         resolved_cache: list[
-            KVCache | RotatingKVCache | BatchKVCache | BatchRotatingKVCache | None
+            KVCache | RotatingKVCache | None
         ]
         if cache is None:
             resolved_cache = [None] * len(self.layers)
@@ -844,7 +827,7 @@ class LanguageModel(nn.Module):
         mask: mx.array | None = None,
         cache: (
             Sequence[
-                KVCache | RotatingKVCache | BatchKVCache | BatchRotatingKVCache | None
+                KVCache | RotatingKVCache | None
             ]
             | None
         ) = None,
@@ -948,9 +931,6 @@ class LanguageModel(nn.Module):
                 caches.append(KVCache())
             else:
                 caches.append(
-                    RotatingKVCache(
-                        max_size=self.config.sliding_window,
-                        keep=0,
-                    )
+                    RotatingKVCache(max_size=self.config.sliding_window)
                 )
         return caches

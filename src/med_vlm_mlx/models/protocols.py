@@ -10,10 +10,7 @@ import mlx.nn as nn
 
 from med_vlm_mlx.contracts import (
     CacheComponent,
-    CacheFactory,
-    CacheModel,
     InputTensor,
-    LayeredModel,
     ModelArgument,
 )
 
@@ -58,7 +55,7 @@ class LanguageModelLike(Protocol):
 
 @runtime_checkable
 class GenerationModelLike(Protocol):
-    """Multimodal model interface used by generation and batch scheduling."""
+    """Multimodal model interface used by generation."""
 
     def __call__(
         self,
@@ -123,25 +120,3 @@ def require_language_model(value: object) -> LanguageModelLike:
     if not isinstance(layers, Sequence):
         raise TypeError("Text generation requires language-model cache layers")
     return cast(LanguageModelLike, value)
-
-
-def generation_cache_layers(
-    model: GenerationModelLike | LanguageModelLike,
-) -> Sequence[object]:
-    """Read the cache layout without requiring a decoder forward call."""
-    decoder: object = getattr(model, "language_model", model)
-    layers: object = getattr(decoder, "layers", None)
-    if not isinstance(layers, Sequence):
-        raise TypeError("Cache construction requires language-model layers")
-    return cast(Sequence[object], layers)
-
-
-def generation_cache_model(
-    model: GenerationModelLike | LanguageModelLike,
-) -> CacheModel:
-    """Preserve outer cache factories; otherwise resolve the decoder's layers."""
-    if isinstance(model, CacheFactory):
-        return model
-    generation_cache_layers(model)
-    # Only the layers sequence is used by the default cache constructor.
-    return cast(LayeredModel, getattr(model, "language_model", model))

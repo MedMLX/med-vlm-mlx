@@ -53,13 +53,6 @@ def einsum(subscripts: str, *operands: mx.array) -> mx.array:
     return cast(_MlxBoundaries, mx).einsum(subscripts, *operands)
 
 
-def array_depends(
-    value: mx.array, dependencies: mx.array | Sequence[mx.array]
-) -> mx.array:
-    """Keep an array value while adding native graph evaluation dependencies."""
-    return cast(_MlxBoundaries, mx).depends(value, dependencies)
-
-
 def save_safetensors(
     file: str | Path,
     arrays: dict[str, mx.array],
@@ -165,8 +158,6 @@ type StateView = (
     | Mapping[Hashable, StateView]
 )
 type KVPair = tuple[mx.array, mx.array]
-type QuantizedTensor = tuple[mx.array, mx.array, mx.array]
-type KVBuffer = mx.array | QuantizedTensor
 
 # The int constructor validates arbitrary ingress values and either returns an
 # int or raises its native exception. Keep that error behavior
@@ -222,16 +213,16 @@ type CacheComponent = CacheEntry | tuple[CacheComponent, ...]
 
 
 class AttentionCache(CacheEntry, Protocol):
-    """Dense or quantized attention cache; offsets may be per batch row."""
+    """Dense attention cache."""
 
     @property
     def offset(self) -> int | mx.array:
-        """Return the number of cached tokens, per batch row when batched."""
+        """Return the number of cached tokens."""
         ...
 
     def update_and_fetch(
         self, keys: mx.array, values: mx.array
-    ) -> tuple[KVBuffer, KVBuffer]:
+    ) -> tuple[mx.array, mx.array]:
         """Append one step of keys and values and return the full cache buffers."""
         ...
 
@@ -255,13 +246,6 @@ class CacheFactory(Protocol):
 
 
 type CacheModel = LayeredModel | CacheFactory
-
-
-class KVQuantConfig(TypedDict):
-    """Uniform KV-cache quantization options accepted by MLX caches."""
-
-    bits: int
-    group_size: int
 
 
 class RopeScaling(TypedDict, total=False):
@@ -385,22 +369,6 @@ def array_int_rows(value: mx.array) -> list[list[int]]:
     ):
         return [row for row in cast(list[object], result) if is_int_list(row)]
     raise TypeError("Expected a two-dimensional integer token array")
-
-
-def _is_number_list(value: object) -> TypeIs[list[int | float | complex]]:
-    return isinstance(value, list) and all(
-        isinstance(item, (int, float, complex)) for item in cast(list[object], value)
-    )
-
-
-def array_number_rows(value: mx.array) -> list[list[int | float | complex]]:
-    """Read numeric mask values without converting their dtype or truth values."""
-    result: object = value.tolist()
-    if isinstance(result, list) and all(
-        _is_number_list(row) for row in cast(list[object], result)
-    ):
-        return [row for row in cast(list[object], result) if _is_number_list(row)]
-    raise TypeError("Expected a two-dimensional numeric mask array")
 
 
 def is_cache_entry_list(value: object) -> TypeIs[list[CacheEntry]]:

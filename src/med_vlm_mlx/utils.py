@@ -10,7 +10,6 @@ from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from io import BytesIO
 from pathlib import Path
-from textwrap import dedent
 from types import ModuleType
 from typing import (
     TYPE_CHECKING,
@@ -776,71 +775,6 @@ def create_model_card(
     card.save(Path(path) / "README.md")
 
 
-def upload_to_hub(path: str, upload_repo: str, *, private: bool = True) -> None:
-    """
-    Uploads the model to Hugging Face hub.
-
-    Args:
-        path (str): Local path to the model.
-        upload_repo (str): Name of the HF repo to upload to.
-        private (bool): Whether to create a private repository if it does not exist.
-    """
-    from huggingface_hub import HfApi, ModelCard, ModelCardData, logging
-
-    from med_vlm_mlx import __version__
-
-    logging.set_verbosity_info()
-    card_path = Path(path) / "README.md"
-    card = ModelCard.load(card_path)
-
-    if not isinstance(card.data, ModelCardData):
-        raise TypeError("Model cards require ModelCardData metadata")
-    hf_path = card.data.base_model
-
-    if hf_path is not None:
-        provenance = f"""
-        This model was converted to MLX format from [`{hf_path}`](https://huggingface.co/{hf_path})
-        using med-vlm-mlx version **{__version__}**, MedMLX's fork of
-        [MLX-VLM](https://github.com/Blaizzy/mlx-vlm).
-        Refer to the [original model card](https://huggingface.co/{hf_path}) for details.
-        """
-    else:
-        provenance = ""
-
-    card.text = dedent(f"""
-        # {upload_repo}
-        {provenance}
-        ## Use with med-vlm-mlx
-
-        On Apple Silicon with Python 3.13:
-
-        ```bash
-        uv venv --python 3.13
-        source .venv/bin/activate
-        uv pip install "med-vlm-mlx>=0.5.0"
-        ```
-
-        ```bash
-        med-vlm-mlx generate \\
-          --model {upload_repo} \\
-          --max-tokens 100 \\
-          --temperature 0.0 \\
-          --prompt "Describe this image." \\
-          --image <path_to_image>
-        ```
-        """)
-    card.save(card_path)
-
-    api = HfApi()
-    api.create_repo(repo_id=upload_repo, exist_ok=True, private=private)
-    api.upload_folder(
-        folder_path=path,
-        repo_id=upload_repo,
-        repo_type="model",
-    )
-    print(f"Upload successful, go to https://huggingface.co/{upload_repo} for details.")
-
-
 def save_weights(
     save_path: str | Path,
     model: nn.Module,
@@ -1190,26 +1124,6 @@ def prepare_inputs(
     if "images" in result:
         result["pixel_values"] = result.pop("images")
     return to_mlx(result)
-
-
-type ImageShape = tuple[int, int] | tuple[int, int, int]
-
-
-def group_images_by_shape(
-    images: list[Image.Image], disable_grouping: bool = False
-) -> tuple[dict[ImageShape, list[Image.Image]], dict[ImageShape, list[int]]]:
-    """Group equal-size images, or include their index to disable grouping."""
-    grouped_images: dict[ImageShape, list[Image.Image]] = {}
-    grouped_indices: dict[ImageShape, list[int]] = {}
-    for index, image in enumerate(images):
-        shape: ImageShape = (
-            (image.height, image.width, index)
-            if disable_grouping
-            else (image.height, image.width)
-        )
-        grouped_images.setdefault(shape, []).append(image)
-        grouped_indices.setdefault(shape, []).append(index)
-    return grouped_images, grouped_indices
 
 
 def resolve_eos_token_ids(eos_token_ids: object, tokenizer: object) -> list[int]:

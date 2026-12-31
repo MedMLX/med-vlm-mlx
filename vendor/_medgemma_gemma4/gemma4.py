@@ -21,8 +21,6 @@ from _medgemma_gemma4.vision import VisionModel
 from med_vlm_mlx.contracts import evaluate
 from med_vlm_mlx.models.base import InputEmbeddingsFeatures, LanguageModelOutput
 from med_vlm_mlx.models.cache import (
-    BatchKVCache,
-    BatchRotatingKVCache,
     KVCache,
     RotatingKVCache,
 )
@@ -203,7 +201,7 @@ class Model(nn.Module):
         mask: mx.array | None = None,
         cache: (
             Sequence[
-                KVCache | RotatingKVCache | BatchKVCache | BatchRotatingKVCache | None
+                KVCache | RotatingKVCache | None
             ]
             | None
         ) = None,

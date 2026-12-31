@@ -4,7 +4,6 @@ from pydantic import BaseModel, TypeAdapter
 
 from med_vlm_mlx.contracts import JSONObject, JSONValue
 from med_vlm_mlx.generate import (
-    DEFAULT_REPETITION_CONTEXT_SIZE,
     DEFAULT_TEMPERATURE,
     DEFAULT_TOP_P,
 )
@@ -20,9 +19,6 @@ from med_vlm_mlx.server.generation import (
 from med_vlm_mlx.server.runtime import runtime
 
 _JSON_VALUE = TypeAdapter(JSONValue)
-_LOGIT_BIAS = TypeAdapter(dict[int, float] | None)
-_RAW_LOGIT_BIAS = TypeAdapter(dict[str, float] | None)
-_OPTIONAL_FLOAT = TypeAdapter(float | None)
 _OPTIONAL_INT = TypeAdapter(int | None)
 _OPTIONAL_STRING = TypeAdapter(str | None)
 _OPTIONAL_BOOL = TypeAdapter(bool | None)
@@ -174,13 +170,6 @@ def build_gen_args(
         max_tokens = getattr(request, "max_output_tokens", None)
     if max_tokens is None:
         max_tokens = get_server_max_tokens()
-    logit_bias = _RAW_LOGIT_BIAS.validate_python(
-        getattr(request, "logit_bias", None), strict=True
-    )
-    if logit_bias is not None:
-        parsed_logit_bias = {int(k): v for k, v in logit_bias.items()}
-    else:
-        parsed_logit_bias = None
     standard_reasoning, reasoning_effort, has_standard_reasoning = (
         _standard_reasoning_control(request)
     )
@@ -215,52 +204,10 @@ def build_gen_args(
         top_k=_INT.validate_python(
             _request_field_or_default(request, "top_k", default_top_k), strict=True
         ),
-        min_p=_FLOAT.validate_python(getattr(request, "min_p", 0.0), strict=True),
-        top_n_sigma=_FLOAT.validate_python(
-            getattr(request, "top_n_sigma", 0.0), strict=True
-        ),
-        p_less=_BOOL.validate_python(getattr(request, "p_less", False), strict=True),
-        typical_p=_FLOAT.validate_python(
-            getattr(request, "typical_p", 1.0), strict=True
-        ),
         seed=_OPTIONAL_INT.validate_python(getattr(request, "seed", None), strict=True),
         logprobs=_BOOL.validate_python(
             bool(getattr(request, "logprobs", False)), strict=True
         ),
-        repetition_penalty=_OPTIONAL_FLOAT.validate_python(
-            getattr(request, "repetition_penalty", None), strict=True
-        ),
-        repetition_context_size=_OPTIONAL_INT.validate_python(
-            _request_field_or_default(
-                request,
-                "repetition_context_size",
-                DEFAULT_REPETITION_CONTEXT_SIZE,
-            ),
-            strict=True,
-        ),
-        presence_penalty=_OPTIONAL_FLOAT.validate_python(
-            getattr(request, "presence_penalty", None), strict=True
-        ),
-        presence_context_size=_OPTIONAL_INT.validate_python(
-            _request_field_or_default(
-                request,
-                "presence_context_size",
-                DEFAULT_REPETITION_CONTEXT_SIZE,
-            ),
-            strict=True,
-        ),
-        frequency_penalty=_OPTIONAL_FLOAT.validate_python(
-            getattr(request, "frequency_penalty", None), strict=True
-        ),
-        frequency_context_size=_OPTIONAL_INT.validate_python(
-            _request_field_or_default(
-                request,
-                "frequency_context_size",
-                DEFAULT_REPETITION_CONTEXT_SIZE,
-            ),
-            strict=True,
-        ),
-        logit_bias=_LOGIT_BIAS.validate_python(parsed_logit_bias, strict=True),
         enable_thinking=_BOOL.validate_python(enable_thinking, strict=True),
         reasoning=_OPTIONAL_BOOL.validate_python(template_reasoning, strict=True),
         reasoning_effort=_OPTIONAL_STRING.validate_python(

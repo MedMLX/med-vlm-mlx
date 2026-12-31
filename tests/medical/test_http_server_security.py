@@ -147,6 +147,35 @@ def test_malformed_content_type_returns_validation_error(kind: object) -> None:
     assert response.status_code == 422
 
 
+def test_removed_sampling_options_fail_unless_they_change_nothing() -> None:
+    """Extra request fields are kept, so ignored sampling options must be refused."""
+    payload = {
+        "model": "medgemma",
+        "messages": [{"role": "user", "content": "Describe the image."}],
+    }
+    ChatRequest.model_validate(
+        {
+            **payload,
+            "min_p": 0,
+            "top_n_sigma": 0,
+            "p_less": False,
+            "typical_p": 1.0,
+            "repetition_penalty": 1,
+            "repetition_context_size": 20,
+            "presence_penalty": 0.0,
+            "frequency_penalty": None,
+            "logit_bias": {},
+            "user": "client-field",
+        }
+    )
+    with TestClient(app, base_url="http://localhost") as client:
+        response = client.post(
+            "/v1/chat/completions", json={**payload, "repetition_penalty": 1.3}
+        )
+    assert response.status_code == 422
+    assert "repetition_penalty is unsupported" in response.text
+
+
 def test_non_ascii_authorization_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MLX_VLM_SERVER_API_KEY", "secret")
     with TestClient(app, base_url="http://localhost") as client:

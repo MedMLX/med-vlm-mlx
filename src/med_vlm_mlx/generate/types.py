@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Protocol, ReadOnly, TypeIs, cast, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, ReadOnly, cast, runtime_checkable
 from typing import Unpack as Unpack
 
 import mlx.core as mx
@@ -99,19 +99,7 @@ class ProcessorForwardOptions(
 
 
 class GenerationForwardOptions(TypedDict, total=False):
-    repetition_penalty: float | None
-    repetition_context_size: int | None
-    presence_penalty: float | None
-    presence_context_size: int | None
-    frequency_penalty: float | None
-    frequency_context_size: int | None
-    min_p: float
-    logit_bias: dict[int, float] | None
     prompt_cache: list[CacheEntry] | None
-    max_kv_size: int | None
-    kv_bits: float | None
-    kv_group_size: int
-    quantized_kv_start: int
     sampler: Callable[[mx.array], mx.array] | None
     prefill_step_size: int | None
     resize_shape: tuple[int, int] | None
@@ -122,9 +110,6 @@ class GenerationForwardOptions(TypedDict, total=False):
     vision_cache: VisionFeatureCache | None
     prompt_cache_state: PromptCacheState | None
     seed: int | None
-    top_n_sigma: float
-    p_less: bool
-    typical_p: float
     cached_image_features: mx.array | Sequence[mx.array] | None
     attention_mask_4d: mx.array | None
     prompt_key_validity: mx.array | None
@@ -158,34 +143,6 @@ class GenerationOptions(GenerationOptionsBase, total=False):
     logits_processors: list[Callable[[mx.array, mx.array], mx.array]] | None
     eos_tokens: list[int] | list[str] | None
     stopping_criteria: StopCriteria | Callable[[int | mx.array], bool] | None
-
-
-class BatchGenerationOptions(GenerationOptionsBase, total=False):
-    logits_processors: (
-        list[Callable[[mx.array, mx.array], mx.array]]
-        | list[list[Callable[[mx.array, mx.array], mx.array]] | None]
-        | None
-    )
-
-
-def is_logits_processor_list(
-    values: (
-        list[Callable[[mx.array, mx.array], mx.array]]
-        | list[list[Callable[[mx.array, mx.array], mx.array]] | None]
-    ),
-) -> TypeIs[list[Callable[[mx.array, mx.array], mx.array]]]:
-    """Distinguish shared callbacks from a list of per-row callback lists."""
-    return all(callable(value) for value in values)
-
-
-def is_per_row_logits_processor_list(
-    values: (
-        list[Callable[[mx.array, mx.array], mx.array]]
-        | list[list[Callable[[mx.array, mx.array], mx.array]] | None]
-    ),
-) -> TypeIs[list[list[Callable[[mx.array, mx.array], mx.array]] | None]]:
-    """Distinguish a list of per-row callback lists from shared callbacks."""
-    return all(value is None or isinstance(value, list) for value in values)
 
 
 class GenerateTextKwargs(

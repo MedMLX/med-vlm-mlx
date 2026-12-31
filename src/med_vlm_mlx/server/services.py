@@ -2,18 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 
-from med_vlm_mlx.contracts import ImageSource
-from med_vlm_mlx.generate.types import GenerateTextKwargs, ProcessorLike, TokenizerLike
+from med_vlm_mlx.generate.types import ProcessorLike, TokenizerLike
 from med_vlm_mlx.models.protocols import GenerationConfigLike, GenerationModelLike
 from med_vlm_mlx.server.schemas import ChatLogprobContent
-
-if TYPE_CHECKING:
-    from med_vlm_mlx.server.generation import GenerationArguments
-
 
 type LoadedModel = tuple[
     GenerationModelLike, ProcessorLike | TokenizerLike, GenerationConfigLike
@@ -30,22 +25,6 @@ class CachedModelLoader(Protocol):
         model_kind: str = "auto",
     ) -> LoadedModel:
         """Return the model, processor and config for ``model_path``."""
-        ...
-
-
-class ContextPreflight(Protocol):
-    """Validate that a prompt fits the loaded model's context budget."""
-
-    def __call__(
-        self,
-        *,
-        endpoint: str,
-        model: str,
-        prompt: str,
-        images: list[ImageSource] | None = None,
-        args: GenerationArguments,
-    ) -> Awaitable[None]:
-        """Return an awaitable that raises when the request exceeds the budget."""
         ...
 
 
@@ -75,22 +54,8 @@ class LogprobFormatter(Protocol):
 
 @dataclass(frozen=True)
 class ProtocolServices:
-    """Application-owned callbacks; canonical generation functions are imported directly."""
+    """Application-owned callbacks used by the routes."""
 
     get_cached_model: CachedModelLoader
-    preflight_stream_context_budget: ContextPreflight
     count_thinking_tag_tokens: Callable[[str, str | None, str | None], int]
     make_logprob_content: LogprobFormatter
-
-
-def generation_kwargs(
-    args: GenerationArguments, overrides: GenerateTextKwargs | None = None
-) -> GenerateTextKwargs:
-    """Merge request options with the current runtime caches before keyword expansion."""
-    from med_vlm_mlx.server.runtime import runtime
-
-    kwargs = args.to_generate_kwargs()
-    kwargs["vision_cache"] = runtime.model_cache.for_kind().get("vision_cache")
-    if overrides:
-        kwargs.update(overrides)
-    return kwargs

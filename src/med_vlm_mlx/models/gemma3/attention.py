@@ -2,28 +2,16 @@
 
 import mlx.core as mx
 
-from med_vlm_mlx.contracts import AttentionCache, array_int_rows, parse_int
-from med_vlm_mlx.models.cache import BatchRotatingKVCache
+from med_vlm_mlx.contracts import AttentionCache, array_int_rows
 
 
 def prompt_position(cache: AttentionCache | None) -> int:
-    """Locate a query in the padded prompt, independently of per-row RoPE offsets.
-
-    No cache starts at zero. A batched rotating cache uses its maximum row offset;
-    other caches use an integer offset or a scalar ``position`` attribute.
-    """
+    """Locate a query in the prompt: the cache offset, or zero without a cache."""
     if cache is None:
         return 0
-    if isinstance(cache, BatchRotatingKVCache):
-        # Warm rows align their prefix ends, even when the stored sliding
-        # windows have discarded earlier columns. The ring cursor is local.
-        return parse_int(mx.max(cache.offset).item())
-    if isinstance(cache.offset, int):
-        return cache.offset
-    position: object = getattr(cache, "position", None)
-    if not isinstance(position, int):
-        raise TypeError("Gemma batched attention requires a scalar cache column cursor")
-    return position
+    if not isinstance(cache.offset, int):
+        raise TypeError("Gemma attention requires an integer cache offset")
+    return cache.offset
 
 
 def image_attention_metadata(
