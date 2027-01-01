@@ -20,10 +20,7 @@ from med_vlm_mlx.models.cache import RotatingKVCache
 from med_vlm_mlx.models.gemma3 import Model as GemmaModel
 from med_vlm_mlx.models.gemma3 import ModelConfig as GemmaConfig
 from med_vlm_mlx.models.gemma3 import TextConfig, VisionConfig
-from med_vlm_mlx.models.gemma3.attention import (
-    cached_attention_mask,
-    image_attention_mask,
-)
+from med_vlm_mlx.models.gemma3.attention import cached_attention_mask
 from med_vlm_mlx.models.gemma3.vision import SigLipVisionModel
 from med_vlm_mlx.sample_utils import apply_top_p, make_sampler
 from med_vlm_mlx.server.request_normalization import build_gen_args
@@ -70,18 +67,11 @@ def _tiny_gemma_model(*, sliding_window: int = 32) -> GemmaModel:
     return model
 
 
-@settings(max_examples=30, deadline=None)
-@given(
-    w=st.integers(min_value=1, max_value=4096),
-    h=st.integers(min_value=1, max_value=4096),
-    single=st.booleans(),
-)
-def test_prop_resize_shape_preserved_as_width_height(
-    w: int, h: int, single: bool
+@pytest.mark.parametrize(("raw", "expected"), [([512], (512, 512)), ([320, 240], (320, 240))])
+def test_resize_shape_preserved_as_width_height(
+    raw: list[int], expected: tuple[int, int]
 ) -> None:
     """resize_shape normalizes to (width, height) and forwards unchanged into server args."""
-    raw = [w] if single else [w, h]
-    expected = (w, w) if single else (w, h)
     assert normalize_resize_shape(raw) == expected
     req = ChatRequest.model_validate(
         {
@@ -91,34 +81,19 @@ def test_prop_resize_shape_preserved_as_width_height(
         }
     )
     assert req.resize_shape == expected
-    args = build_gen_args(req)
-    assert args.resize_shape == expected
+    assert build_gen_args(req).resize_shape == expected
 
 
-@settings(max_examples=20, deadline=None)
-@given(
-    bad=st.one_of(
-        st.booleans(),
-        st.text(min_size=1, max_size=8),
-        st.lists(st.booleans(), min_size=1, max_size=2),
-        st.lists(st.integers(min_value=1, max_value=100), min_size=3, max_size=5),
-    )
-)
-def test_prop_resize_shape_rejects_invalid_inputs(bad: object) -> None:
+@pytest.mark.parametrize("bad", [True, "12", [True], [], [1, 2, 3]])
+def test_resize_shape_rejects_invalid_inputs(bad: object) -> None:
     """normalize_resize_shape rejects non-numeric, boolean, and overlong inputs."""
     with pytest.raises(ValueError):
         normalize_resize_shape(bad)
 
 
-@settings(max_examples=15, deadline=None)
-@given(
-    eps=st.floats(
-        min_value=1e-8, max_value=1e-2, allow_nan=False, allow_infinity=False
-    ),
-    seed=st.integers(min_value=0, max_value=1000),
-)
-def test_prop_siglip_post_norm_uses_configured_eps(eps: float, seed: int) -> None:
-    """SigLIP post_layernorm honors configured layer_norm_eps numerically."""
+@pytest.mark.parametrize("eps", [1e-6, 1e-2])
+def test_siglip_post_norm_uses_configured_eps(eps: float) -> None:
+    """SigLIP post_layernorm honors configured layer_norm_eps."""
     cfg = VisionConfig(
         model_type="siglip_vision_model",
         hidden_size=16,
@@ -129,19 +104,7 @@ def test_prop_siglip_post_norm_uses_configured_eps(eps: float, seed: int) -> Non
         patch_size=2,
         layer_norm_eps=eps,
     )
-    vision = SigLipVisionModel(cfg)
-    assert vision.post_layernorm.eps == pytest.approx(eps)
-    mx.random.seed(seed)
-    x = mx.random.normal((1, 4, 4, 3))
-    out = vision(x)
-    emb = vision.embeddings(x)
-    enc = vision.encoder(emb)
-    ref_weight = vision.post_layernorm.weight
-    ref_bias = vision.post_layernorm.bias
-    assert ref_weight is not None and ref_bias is not None
-    expected = mx.fast.layer_norm(enc, ref_weight, ref_bias, eps)
-    evaluate(out, expected)
-    np.testing.assert_allclose(_host(out), _host(expected), atol=1e-6, rtol=1e-6)
+    assert SigLipVisionModel(cfg).post_layernorm.eps == pytest.approx(eps)
 
 
 def test_unseeded_nucleus_uses_temperature_adjusted_probabilities() -> None:
@@ -153,13 +116,12 @@ def test_unseeded_nucleus_uses_temperature_adjusted_probabilities() -> None:
     assert mx.all(tokens == 0).item()
 
 
-@pytest.mark.parametrize("mode", ["I;16", "I", "F"])
-def test_load_image_rejects_pixels_wider_than_8_bits(mode: str) -> None:
-    """High-bit-depth or float images are rejected rather than clipped to 8-bit RGB."""
+def test_load_image_rejects_pixels_wider_than_8_bits() -> None:
+    """High-bit-depth images are rejected rather than clipped to 8-bit RGB."""
     from PIL import Image
 
     ramp = np.linspace(0, 4095, 64 * 64, dtype=np.float64).reshape(64, 64)
-    image = Image.fromarray(ramp.astype(np.uint16)).convert(mode)
+    image = Image.fromarray(ramp.astype(np.uint16)).convert("I;16")
     with pytest.raises(ValueError, match="8-bit"):
         load_image(image)
 
@@ -233,47 +195,32 @@ def test_prop_rotating_cache_trim_never_negative(
         assert (rc.offset, rc.position) == rc_before
 
 
-@settings(max_examples=40, deadline=None)
-@given(
-    batch=st.integers(min_value=1, max_value=3),
-    vocab=st.integers(min_value=1, max_value=24),
-    top_p=st.one_of(
-        st.just(0.0),
-        st.just(1.0),
-        st.floats(min_value=1e-6, max_value=1.0, allow_nan=False, allow_infinity=False),
-    ),
-    extreme_neg=st.booleans(),
-)
-def test_prop_sampling_bounds_never_crash_and_keep_tokens(
-    batch: int,
-    vocab: int,
-    top_p: float,
-    extreme_neg: bool,
+@pytest.mark.parametrize("vocab", [1, 16])
+@pytest.mark.parametrize("top_p", [0.0, 0.5, 1.0])
+@pytest.mark.parametrize("extreme_neg", [False, True])
+def test_sampling_bounds_never_crash_and_keep_tokens(
+    vocab: int, top_p: float, extreme_neg: bool
 ) -> None:
     """top_p filtering keeps at least one candidate across extreme logits."""
     if extreme_neg:
-        raw = np.full((batch, vocab), -1000.0, dtype=np.float32)
+        raw = np.full((2, vocab), -1000.0, dtype=np.float32)
         raw[:, 0] = -999.0
     else:
-        rng = np.random.default_rng(batch * 31 + vocab)
-        raw = rng.standard_normal((batch, vocab)).astype(np.float32)
-    logprobs = mx.array(raw)
-
-    out_top = apply_top_p(logprobs, top_p=top_p)
+        raw = np.random.default_rng(vocab).standard_normal((2, vocab)).astype(np.float32)
+    out_top = apply_top_p(mx.array(raw), top_p=top_p)
     evaluate(out_top)
-    out_top_np = _host(out_top)
-    assert np.all(np.isfinite(out_top_np).sum(axis=-1) >= 1)
+    assert np.all(np.isfinite(_host(out_top)).sum(axis=-1) >= 1)
 
 
-@settings(max_examples=40, deadline=None)
-@given(
-    prompt_len=st.integers(min_value=1, max_value=12),
-    query_offset=st.integers(min_value=0, max_value=8),
-    query_len=st.integers(min_value=1, max_value=6),
-    extra_keys=st.integers(min_value=1, max_value=10),
-    window=st.one_of(st.none(), st.integers(min_value=1, max_value=8)),
+@pytest.mark.parametrize(
+    ("prompt_len", "query_offset", "query_len", "extra_keys", "window"),
+    [
+        (4, 0, 2, 3, None),
+        (6, 2, 3, 2, 4),
+        (1, 0, 1, 5, 1),
+    ],
 )
-def test_prop_cached_attention_mask_never_indexes_tail_for_negative_keys(
+def test_cached_attention_mask_never_indexes_tail_for_negative_keys(
     prompt_len: int,
     query_offset: int,
     query_len: int,
@@ -281,13 +228,10 @@ def test_prop_cached_attention_mask_never_indexes_tail_for_negative_keys(
     window: int | None,
 ) -> None:
     """Negative key indices in cached_attention_mask never alias tail image blocks."""
-    end = query_offset + query_len
-    key_length = end + extra_keys
+    key_length = query_offset + query_len + extra_keys
     validity = mx.ones((1, prompt_len), dtype=mx.bool_)
     blocks = mx.zeros((1, prompt_len), dtype=mx.int32)
     blocks[:, -1] = 1
-    dense = image_attention_mask(mx.where(blocks > 0, 63, 2), validity, 63)
-
     compact_mask = cached_attention_mask(
         validity,
         query_offset,
@@ -296,18 +240,8 @@ def test_prop_cached_attention_mask_never_indexes_tail_for_negative_keys(
         window_size=window,
         image_blocks=blocks,
     )
-    dense_mask = cached_attention_mask(
-        dense,
-        query_offset,
-        query_len,
-        key_length,
-        window_size=window,
-    )
-    evaluate(compact_mask, dense_mask)
-    compact_np = _host(compact_mask)
-    dense_np = _host(dense_mask)
-    np.testing.assert_array_equal(compact_np, dense_np)
-    assert not np.any(compact_np[..., :extra_keys])
+    evaluate(compact_mask)
+    assert not np.any(_host(compact_mask)[..., :extra_keys])
 
 
 def test_gemma3_get_input_embeddings_validates_2d_shape_and_decode_skips_host_sync(

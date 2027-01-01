@@ -43,19 +43,6 @@ def image_attention_metadata(
     return padding_mask.astype(mx.bool_), mx.where(is_image, blocks, 0)
 
 
-def image_attention_mask(
-    input_ids: mx.array, padding_mask: mx.array | None, image_token_id: int
-) -> mx.array:
-    """Materialize the full causal-text/bidirectional-image mask for explicit callers.
-
-    The model carries :func:`image_attention_metadata` instead. This dense helper
-    retains the ``(batch, 1, sequence, sequence)`` mask interface.
-    """
-    validity, blocks = image_attention_metadata(input_ids, padding_mask, image_token_id)
-    length = input_ids.shape[1]
-    return cached_attention_mask(validity, 0, length, length, image_blocks=blocks)
-
-
 def image_aligned_prefill_sizes(
     blocks: mx.array | None, offset: int, length: int, step_size: int
 ) -> list[int]:

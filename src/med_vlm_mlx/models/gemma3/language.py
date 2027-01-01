@@ -362,9 +362,8 @@ class Gemma3Model(nn.Module):
             mask: Explicit attention mask shared by all layers.
             cache: One cache per layer; ``None`` entries mean no cache. The
                 sequence must match the layer count.
-            attention_mask_4d: Boolean ``(batch, 1, prompt, prompt)`` prompt
-                mask from ``image_attention_mask``; each layer slices it for the
-                current cache window.
+            attention_mask_4d: Optional dense boolean ``(batch, 1, prompt, prompt)``
+                prompt mask; each layer slices it for the current cache window.
             prompt_key_validity: Compact boolean ``(batch, prompt)`` key validity.
             prompt_image_blocks: Compact int32 IDs, positive within image blocks
                 and zero for text. Supply both compact arrays together, without

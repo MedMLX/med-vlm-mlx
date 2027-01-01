@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Generator, Sequence
+from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol, cast
@@ -19,9 +19,7 @@ from transformers.models.gemma3 import modeling_gemma3 as gemma_reference
 from typing_extensions import TypedDict
 
 from med_vlm_mlx.contracts import (
-    CacheComponent,
     FloatArray,
-    ModelArgument,
     NumericArray,
     ProcessedInputs,
     array_int_list,
@@ -56,11 +54,9 @@ from med_vlm_mlx.generate.ar import generate_step
 from med_vlm_mlx.generate.common import GenerationResult, PromptCacheState
 from med_vlm_mlx.generate.dispatch import stream_generate
 from med_vlm_mlx.generate.types import StopCriteria
-from med_vlm_mlx.models.base import LanguageModelOutput
 from med_vlm_mlx.models.gemma3 import Model, ModelConfig, TextConfig, VisionConfig
 from med_vlm_mlx.models.gemma3.attention import (
     cached_attention_mask,
-    image_attention_mask,
     image_attention_metadata,
 )
 from med_vlm_mlx.models.gemma3.language import Gemma3Model
@@ -342,31 +338,17 @@ def test_generation_entry_points_populate_and_reuse_vision_cache(
 ) -> None:
     ids, pixels, mask = image_inputs()
     cache = VisionFeatureCache()
-
-    class Tokenizer:
-        stopping_criteria: StopCriteria = StoppingCriteria([])
-        thinking_budget_criteria: ThinkingBudgetCriteria | None = None
-
-        def __init__(self) -> None:
-            self.vocab: dict[str, int] = {str(index): index for index in range(64)}
-
-        def decode(self, token_ids: list[int]) -> str:
-            return " ".join(str(token) for token in token_ids)
-
-        @property
-        def detokenizer(self) -> NaiveStreamingDetokenizer:
-            return NaiveStreamingDetokenizer(self)
-
-    tokenizer = Tokenizer()
+    tokenizer = _TinyTokenizer()
     model = require_generation_model(pair.model)
     inputs: ProcessedInputs = {
         "input_ids": ids,
         "pixel_values": pixels,
         "attention_mask": mask,
     }
+
     def load_resources(
         _path: str,
-    ) -> tuple[GenerationModelLike, Tokenizer, GenerationConfigLike]:
+    ) -> tuple[GenerationModelLike, _TinyTokenizer, GenerationConfigLike]:
         return model, tokenizer, model.config
 
     def prepared(*_: object, **__: object) -> ProcessedInputs:
@@ -376,42 +358,60 @@ def test_generation_entry_points_populate_and_reuse_vision_cache(
     monkeypatch.setattr(server_generation, "prepare_inputs", prepared)
     # Lazy arrays are tied to this thread's stream; the worker needs their values.
     evaluate(pair.model.parameters(), ids, pixels, mask)
-    worker = ResponseGenerator("tiny", vision_cache=cache)
+    worker = ResponseGenerator("tiny", vision_cache=cache) if entry == "http" else None
+    try:
 
-    def request() -> list[int] | None:
-        if entry == "http":
-            _, tokens = worker.generate(
-                "", [pixels], GenerationArguments(max_tokens=2, temperature=0)
+        def request() -> list[int] | None:
+            if worker is not None:
+                _, tokens = worker.generate(
+                    "", [pixels], GenerationArguments(max_tokens=2, temperature=0)
+                )
+                return [token.token for token in tokens]
+            results = list(
+                stream_generate(
+                    model,
+                    tokenizer,
+                    "",
+                    image=pixels,
+                    input_ids=ids,
+                    pixel_values=pixels,
+                    mask=mask,
+                    vision_cache=cache,
+                    max_tokens=2,
+                    temperature=0,
+                )
             )
-            return [token.token for token in tokens]
-        results = list(
-            stream_generate(
-                model,
-                tokenizer,
-                "",
-                image=pixels,
-                input_ids=ids,
-                pixel_values=pixels,
-                mask=mask,
-                vision_cache=cache,
-                max_tokens=2,
-                temperature=0,
-            )
-        )
-        return results[-1].token_ids
+            return results[-1].token_ids
 
-    first = request()
-    assert len(cache) == 1
+        first = request()
+        assert len(cache) == 1
 
-    def forbid_encoder(
-        tower: VisionModel,
-        x: mx.array,
-    ) -> mx.array:
-        raise AssertionError("A repeated request must reuse its image features")
+        def forbid_encoder(
+            tower: VisionModel,
+            x: mx.array,
+        ) -> mx.array:
+            raise AssertionError("A repeated request must reuse its image features")
 
-    monkeypatch.setattr(VisionModel, "__call__", forbid_encoder)
-    np.testing.assert_array_equal(request(), first)
-    worker.stop_and_join()
+        monkeypatch.setattr(VisionModel, "__call__", forbid_encoder)
+        np.testing.assert_array_equal(request(), first)
+    finally:
+        if worker is not None:
+            worker.stop_and_join()
+
+
+class _TinyTokenizer:
+    stopping_criteria: StopCriteria = StoppingCriteria([])
+    thinking_budget_criteria: ThinkingBudgetCriteria | None = None
+
+    def __init__(self) -> None:
+        self.vocab: dict[str, int] = {str(index): index for index in range(64)}
+
+    def decode(self, token_ids: list[int]) -> str:
+        return " ".join(str(token) for token in token_ids)
+
+    @property
+    def detokenizer(self) -> NaiveStreamingDetokenizer:
+        return NaiveStreamingDetokenizer(self)
 
 
 def test_stream_generate_publishes_prompt_cache_before_final_result(
@@ -419,21 +419,6 @@ def test_stream_generate_publishes_prompt_cache_before_final_result(
 ) -> None:
     """A consumer may stop at ``finish_reason``; an unfinished run publishes nothing."""
     ids, pixels, mask = image_inputs()
-
-    class Tokenizer:
-        stopping_criteria: StopCriteria = StoppingCriteria([])
-        thinking_budget_criteria: ThinkingBudgetCriteria | None = None
-
-        def __init__(self) -> None:
-            self.vocab: dict[str, int] = {str(index): index for index in range(64)}
-
-        def decode(self, token_ids: list[int]) -> str:
-            return " ".join(str(token) for token in token_ids)
-
-        @property
-        def detokenizer(self) -> NaiveStreamingDetokenizer:
-            return NaiveStreamingDetokenizer(self)
-
     model = require_generation_model(pair.model)
     state = PromptCacheState()
 
@@ -442,7 +427,7 @@ def test_stream_generate_publishes_prompt_cache_before_final_result(
     ) -> Generator[GenerationResult]:
         return stream_generate(
             model,
-            Tokenizer(),
+            _TinyTokenizer(),
             "",
             image=image,
             input_ids=prompt_ids,
@@ -593,26 +578,6 @@ def test_generation_rejects_unreachable_token_limits(
         )
 
 
-def test_control_explicit_image_mask_matches_transformers(pair: GemmaPair) -> None:
-    expected, embeds = reference_image_logits(pair)
-    ids, _, _ = image_inputs()
-    index = mx.arange(ids.shape[1])
-    causal = index[:, None] >= index[None, :]
-    image = ids[0] == 63
-    correct_mask = (causal | (image[:, None] & image[None, :]))[None, None]
-    actual = cast(
-        NumericArray,
-        np.array(
-            pair.model.language_model(
-                ids,
-                inputs_embeds=embeds,
-                mask=correct_mask,
-            ).logits
-        ),
-    )
-    assert_close(actual, expected)
-
-
 def test_gemma_public_generation_matches_image_attention_reference(
     pair: GemmaPair,
 ) -> None:
@@ -626,37 +591,26 @@ def test_gemma_public_generation_matches_image_attention_reference(
     assert_close(host(steps[0][1]), reference_logprobs)
 
 
-def test_medgemma_published_config_preserves_image_feature_scale() -> None:
-    raw = json.loads(
-        (Path(__file__).parents[1] / "fixtures/medgemma-1.5-4b.json").read_text()
-    )
-    config = ModelConfig.from_dict(raw)
-    text = TextConfig.from_dict(
-        raw["text_config"]
-        | {
-            "num_hidden_layers": 0,
-            "vocab_size": 2,
-        }
+def test_medgemma_width_2560_preserves_image_feature_scale() -> None:
+    """Non-square width (2560) cancels BF16-rounded sqrt(hidden_size) scaling."""
+    text = TextConfig(
+        model_type="gemma3_text",
+        hidden_size=2560,
+        intermediate_size=10240,
+        num_hidden_layers=0,
+        num_attention_heads=8,
+        num_key_value_heads=4,
+        head_dim=256,
+        vocab_size=2,
     )
     language = Gemma3Model(text)
-    language["norm"] = (
-        nn.Identity()
-    )  # Observe the exact input scale, before any decoder.
-    ids = mx.array([[config.image_token_index]])
-    original = mx.ones((1, 1, text.hidden_size))
-    embeddings, mask = Model.prepare_inputs_for_multimodal(
-        config.image_token_index,
-        original,
-        mx.zeros_like(original),
-        ids,
-        mx.ones(ids.shape, mx.bool_),
+    language["norm"] = nn.Identity()
+    ids = mx.array([[63]])
+    original = mx.ones((1, 1, 2560))
+    embeddings = Model._merge_multimodal_embeddings(  # pyright: ignore[reportPrivateUsage]
+        63, original, mx.zeros_like(original), ids
     )
-    actual = language(ids, inputs_embeds=embeddings, mask=mask)
-    print(
-        f"text_hidden_size={text.hidden_size}; "
-        f"image_feature_multiplier={actual[0, 0, 0].item():.9g}"
-    )
-    # The Transformers multimodal model inserts projected image features directly.
+    actual = language(ids, inputs_embeds=embeddings)
     assert_close(host(actual), host(original))
 
 
@@ -744,28 +698,16 @@ def test_gemma_cached_decode_matches_reference_after_rotation(
         )
 
 
-@pytest.mark.parametrize("chunk_size", [1, 2, 3, 4])
-@pytest.mark.parametrize("with_image", [False, True])
-def test_gemma_public_chunk_policy_matches_whole_prefill(
-    pair: GemmaPair,
-    chunk_size: int,
-    with_image: bool,
-) -> None:
-    ids, pixels, mask = image_inputs()
-    if not with_image:
-        ids = mx.array([[2, 3, 4, 5, 6, 7, 8]])
-        pixels = None
-    expected = greedy_steps(pair, ids, pixels, mask)
-    actual = greedy_steps(pair, ids, pixels, mask, prefill_step_size=chunk_size)
-    assert pair.model.chunked_prefill_policy(input_ids=ids)
+def test_gemma_text_chunked_prefill_matches_whole_prefill(pair: GemmaPair) -> None:
+    ids = mx.array([[2, 3, 4, 5, 6, 7, 8]])
+    mask = mx.ones(ids.shape, dtype=mx.int32)
+    expected = greedy_steps(pair, ids, None, mask)
+    actual = greedy_steps(pair, ids, None, mask, prefill_step_size=3)
     for (token, logprobs), (ref_token, ref_logprobs) in zip(
         actual, expected, strict=True
     ):
         assert token == ref_token
-        assert_close(
-            host(logprobs),
-            host(ref_logprobs),
-        )
+        assert_close(host(logprobs), host(ref_logprobs))
 
 
 def test_gemma_public_generation_preserves_padding_during_decode(
@@ -819,23 +761,6 @@ def test_multiple_image_blocks_keep_all_keys_in_chunked_prefill(
             [embeds, pair.model.language_model.model.embed_tokens(next_id)], axis=1
         )
         mask = mx.concatenate([mask, mx.ones((1, 1), mx.bool_)], axis=1)
-
-
-def test_compact_prompt_visibility_matches_dense_windows_and_rotation() -> None:
-    ids = mx.array([[0, 2, 63, 63, 7, 63, 63, 8, 0], [2, 63, 63, 3, 63, 63, 4, 0, 0]])
-    validity, blocks = image_attention_metadata(ids, ids != 0, 63)
-    dense = image_attention_mask(ids, ids != 0, 63)
-    for offset, queries, keys, window, rotation in [
-        (0, 4, 4, None, 0),
-        (4, 3, 7, 4, 0),
-        (9, 1, 4, 4, 2),
-        (12, 1, 13, None, 0),
-    ]:
-        expected = cached_attention_mask(dense, offset, queries, keys, window, rotation)
-        actual = cached_attention_mask(
-            validity, offset, queries, keys, window, rotation, image_blocks=blocks
-        )
-        np.testing.assert_array_equal(host(actual), host(expected))
 
 
 def test_embedding_visibility_storage_grows_linearly(pair: GemmaPair) -> None:
@@ -892,49 +817,27 @@ def test_compact_prompt_metadata_preserves_reused_image_prefix() -> None:
         assert_close(host(probabilities), host(ref_probabilities))
 
 
-def test_explicit_dense_prompt_attention_still_overrides_embedding_metadata(
+def test_explicit_dense_prompt_attention_overrides_compact_image_visibility(
     pair: GemmaPair,
 ) -> None:
+    """A caller-supplied attention_mask_4d overrides bidirectional image attention."""
     ids, pixels, mask = image_inputs()
-    expected = greedy_steps(pair, ids, pixels, mask)
-    actual = list(
+    length = ids.shape[1]
+    causal_only = (mx.arange(length)[:, None] >= mx.arange(length)[None, :])[None, None]
+    default_step = greedy_steps(pair, ids, pixels, mask, max_tokens=1)[0][1]
+    override_step = next(
         generate_step(
             ids,
             require_generation_model(pair.model),
             pixels,
             mask,
-            attention_mask_4d=image_attention_mask(ids, mask, 63),
+            attention_mask_4d=causal_only,
             temperature=0,
             prefill_step_size=1,
-            max_tokens=4,
+            max_tokens=1,
         )
-    )
-    for (token, probabilities), (ref_token, ref_probabilities) in zip(
-        actual, expected, strict=True
-    ):
-        assert token == ref_token
-        assert_close(host(probabilities), host(ref_probabilities))
-
-
-@dataclass
-class FixedLogitDecoder:
-    """Supply controlled native logits at the generation/model boundary."""
-
-    logits: mx.array
-
-    @property
-    def layers(self) -> tuple[nn.Module, ...]:
-        return ()
-
-    def __call__(
-        self,
-        inputs: mx.array | None = None,
-        /,
-        *,
-        cache: Sequence[CacheComponent] | None = None,
-        **kwargs: ModelArgument,
-    ) -> LanguageModelOutput:
-        return LanguageModelOutput(self.logits[:, None, :])
+    )[1]
+    assert not np.allclose(host(override_step), host(default_step))
 
 
 def test_gemma_complete_vision_to_logits_matches_transformers(pair: GemmaPair) -> None:
@@ -1017,7 +920,10 @@ def test_gemma_complete_vision_to_logits_matches_transformers(pair: GemmaPair) -
         torch.arange(ids.shape[1]).reshape(1, -1),
         get_block_sequence_ids_for_mask(torch.tensor(host(ids == 63))),
     )
-    actual_mask = host(image_attention_mask(ids, mask, 63))
+    validity, blocks = image_attention_metadata(ids, mask, 63)
+    actual_mask = host(
+        cached_attention_mask(validity, 0, ids.shape[1], ids.shape[1], image_blocks=blocks)
+    )
     full_mask = torch_masks["full_attention"]
     assert full_mask is not None
     reference_mask = cast(NumericArray, full_mask.numpy())

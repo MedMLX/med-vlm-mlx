@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import subprocess
@@ -285,14 +286,12 @@ def test_tool_choice_none_rejects_emitted_calls_and_accepts_text() -> None:
 def test_medmlx_plugin_validates_writes_artifacts_and_supports_cohort(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert MEDGEMMA["id"] == "medgemma"
-    assert MEDGEMMA_2["id"] == "medgemma-2"
-    assert MEDGEMMA.get("setup_supported") is False
-    assert MEDGEMMA_2.get("setup_supported") is False
-    assert MEDGEMMA.get("cohort") == "med_vlm_mlx.medmlx:load_model"
-    assert MEDGEMMA_2.get("cohort") == "med_vlm_mlx.medmlx:load_model"
-    assert MEDGEMMA.get("estimate_peak_bytes") == "med_vlm_mlx.medmlx:estimate_peak_bytes"
-    assert MEDGEMMA_2.get("estimate_peak_bytes") == "med_vlm_mlx.medmlx:estimate_peak_bytes"
+    for entry in (MEDGEMMA, MEDGEMMA_2):
+        for hook in ("cohort", "estimate_peak_bytes"):
+            spec = entry.get(hook)
+            assert isinstance(spec, str) and ":" in spec
+            mod_name, attr = spec.split(":", 1)
+            assert callable(getattr(importlib.import_module(mod_name), attr))
 
     weights = tmp_path / "weights"
     weights.mkdir()

@@ -7,7 +7,7 @@ import os
 import time
 from collections import deque
 from collections.abc import Callable
-from contextlib import closing, nullcontext
+from contextlib import closing
 from dataclasses import dataclass, field
 from itertools import count
 from queue import Empty as QueueEmpty
@@ -754,14 +754,6 @@ class ResponseGenerator:
         self._thread = Thread(target=self._run, daemon=True)
         self._thread.start()
 
-    def _effective_prefill_step_size(self) -> int:
-        prefill_step_size = getattr(self, "prefill_step_size", None)
-        return (
-            get_prefill_step_size()
-            if prefill_step_size is None
-            else int(prefill_step_size)
-        )
-
     def stop_and_join(self, timeout: float | None = None):
         """Stop admission and wait for the admitted requests to finish.
 
@@ -829,8 +821,7 @@ class ResponseGenerator:
 
         # Preprocessing runs on the caller side, serialized because request
         # threads share the mutable fast-tokenizer backend.
-        tokenizer_lock = getattr(self, "_tokenizer_lock", None)
-        with tokenizer_lock if tokenizer_lock is not None else nullcontext():
+        with self._tokenizer_lock:
             raw_inputs = self.cpu_preprocess(prompt, images, args.resize_shape)
         prompt_tokens = count_prompt_tokens(raw_inputs)
 
@@ -1068,7 +1059,7 @@ class ResponseGenerator:
             opts.pop("attention_mask", None)
             opts["mask"] = cast(mx.array, request.raw_inputs.get("attention_mask"))
             opts["skip_special_tokens"] = args.skip_special_tokens
-            opts["prefill_step_size"] = self._effective_prefill_step_size()
+            opts["prefill_step_size"] = self.prefill_step_size
             opts["vision_cache"] = self.vision_cache
             if args.tool_schema is not None:
                 opts["logits_processors"] = [
