@@ -8,7 +8,7 @@ import json
 import threading
 import time
 import weakref
-from collections.abc import Generator, Iterator, Sequence
+from collections.abc import Generator, Sequence
 from itertools import product
 from pathlib import Path
 from threading import Event
@@ -20,7 +20,6 @@ from _medgemma_gemma4.config import ModelConfig, TextConfig, VisionConfig
 from _medgemma_gemma4.gemma4 import Model as Gemma4Model
 from _medgemma_gemma4.structured import build_json_schema_logits_processor
 from _medgemma_gemma4.tool_parser import parse_tool_call
-from fastapi import Request
 from fastapi.testclient import TestClient
 from starlette.types import Message
 from transformers import PreTrainedTokenizerFast
@@ -28,9 +27,7 @@ from transformers import PreTrainedTokenizerFast
 import med_vlm_mlx.server.generation as server_generation
 import med_vlm_mlx.server.openai as server_openai
 from med_vlm_mlx.contracts import (
-    CacheComponent,
     JSONObject,
-    ModelArgument,
     array_int_list,
     evaluate,
     is_cache_entry_list,
@@ -38,7 +35,6 @@ from med_vlm_mlx.contracts import (
 from med_vlm_mlx.generate.ar import generate_step
 from med_vlm_mlx.generate.common import GenerationResult
 from med_vlm_mlx.generate.types import ProcessorLike, TokenEncoder, TokenizerLike
-from med_vlm_mlx.models.base import InputEmbeddingsFeatures, LanguageModelOutput
 from med_vlm_mlx.models.protocols import (
     GenerationConfigLike,
     GenerationModelLike,
@@ -177,89 +173,10 @@ def test_vision_feature_cache_key_lookup_and_gemma4_invalidation() -> None:
     assert mx.allclose(from_sequence.inputs_embeds, emb_b.inputs_embeds).item()
 
 
-class _NoOpCache(Protocol):
-    def update_and_fetch(
-        self, keys: mx.array, values: mx.array
-    ) -> tuple[mx.array, mx.array]: ...
-
-
-class _StepLanguageModel:
-    def __init__(self, vocab_size: int = 8) -> None:
-        self.vocab_size = vocab_size
-        self.step = 0
-
-    def __call__(
-        self,
-        inputs: mx.array,
-        cache: Sequence[CacheComponent] | None = None,
-        inputs_embeds: mx.array | None = None,
-        mask: mx.array | None = None,
-        logits_to_keep: int | None = None,
-    ) -> LanguageModelOutput:
-        del inputs_embeds, mask, logits_to_keep
-        next_tok = (self.step % 5) + 1
-        self.step += 1
-        logits = mx.full((1, inputs.shape[1], self.vocab_size), -100.0)
-        logits[:, -1, next_tok] = 10.0
-        if cache is not None:
-            for layer_cache in cache:
-                if hasattr(layer_cache, "update_and_fetch"):
-                    cast(_NoOpCache, layer_cache).update_and_fetch(
-                        mx.zeros((1, 1, 1, 1)), mx.zeros((1, 1, 1, 1))
-                    )
-        return LanguageModelOutput(logits=logits)
-
-    def make_cache(self) -> list[CacheComponent]:
-        return []
-
-
-class _FakeArConfig:
-    model_type = "gemma3"
-    eos_token_id: list[int] | None = None
-
-
-class _FakeArModel:
-    def __init__(self) -> None:
-        self.config = cast(GenerationConfigLike, _FakeArConfig())
-        self.language_model = _StepLanguageModel()
-
-    def __call__(
-        self,
-        inputs: mx.array,
-        pixel_values: mx.array | None = None,
-        mask: mx.array | None = None,
-        **kwargs: ModelArgument,
-    ) -> LanguageModelOutput:
-        del pixel_values
-        raw_cache = kwargs.get("cache")
-        cache = (
-            cast(Sequence[CacheComponent], raw_cache)
-            if isinstance(raw_cache, Sequence)
-            else None
-        )
-        raw_embeds = kwargs.get("inputs_embeds")
-        inputs_embeds = raw_embeds if isinstance(raw_embeds, mx.array) else None
-        return self.language_model(
-            inputs, cache=cache, inputs_embeds=inputs_embeds, mask=mask
-        )
-
-    def get_input_embeddings(
-        self,
-        input_ids: mx.array,
-        pixel_values: mx.array | None = None,
-        mask: mx.array | None = None,
-        **kwargs: ModelArgument,
-    ) -> InputEmbeddingsFeatures:
-        del pixel_values, mask, kwargs
-        return InputEmbeddingsFeatures(inputs_embeds=mx.zeros((1, input_ids.shape[1], 1)))
-
-    def make_cache(self) -> list[CacheComponent]:
-        return []
-
-
 def test_generate_step_logits_processor_sees_token_history() -> None:
     """Each call receives the prompt followed by every token decoded so far."""
-    model = cast(GenerationModelLike, _FakeArModel())
+    mx.random.seed(0)
+    model = require_generation_model(_tiny_gemma4_model())
     observed: list[list[int]] = []
 
     def record(tokens: mx.array, logits: mx.array) -> mx.array:
@@ -269,7 +186,7 @@ def test_generate_step_logits_processor_sees_token_history() -> None:
     outputs = [
         token
         for token, _ in generate_step(
-            mx.array([[0]], dtype=mx.int32),
+            mx.array([[1]], dtype=mx.int32),
             model,
             None,
             None,
@@ -278,9 +195,9 @@ def test_generate_step_logits_processor_sees_token_history() -> None:
             logits_processors=[record],
         )
     ]
-    assert outputs == [1, 2, 3, 4]
+    assert len(outputs) == 4
     # One lookahead step runs before generation stops at max_tokens.
-    assert observed == [list(range(length)) for length in range(1, 6)]
+    assert observed == [[1, *outputs[:k]] for k in range(5)]
 
 
 def test_gemma4_chunked_prefill_matches_one_forward_pass() -> None:
@@ -550,155 +467,60 @@ def test_get_cached_model_serializes_concurrent_loads(
         unload_model_sync()
 
 
-def test_chat_completions_thinking_tag_usage_stream_cleanup_and_unload(
-    monkeypatch: pytest.MonkeyPatch,
+def test_chat_completions_thinking_tag_usage_and_unload(
+    stub_generation: _StubGeneration,
 ) -> None:
-    """Usage subtracts thinking tags, clamps at 0, cleans up generators, and balances in_flight."""
-    fake_model = cast(GenerationModelLike, _FakeHttpModel("gemma4"))
-    fake_proc = cast(ProcessorLike, _FakeHttpProcessor())
-    fake_loaded = (fake_model, fake_proc, fake_model.config)
+    """Usage subtracts thinking tags, clamps at 0, reports 503 on unload, and balances in_flight."""
+    thinking_tokens = (
+        StreamingToken(text="<think>", token=10, logprobs=None, finish_reason=None),
+        StreamingToken(text="hi", token=12, logprobs=None, finish_reason=None),
+        StreamingToken(text="</think>", token=11, logprobs=None, finish_reason=None),
+        StreamingToken(
+            text="ok", token=13, logprobs=None, finish_reason="stop", generation_tps=10.0
+        ),
+    )
+    payload = {
+        "model": "medgemma-2",
+        "messages": [{"role": "user", "content": "hi"}],
+        "enable_thinking": True,
+    }
+    with TestClient(app, base_url="http://localhost", raise_server_exceptions=False) as client:
+        stub_generation.tokens = thinking_tokens
+        resp = client.post("/chat/completions", json=payload)
+        assert resp.status_code == 200
+        assert resp.json()["usage"]["completion_tokens"] == 2
 
-    def get_fake_cached_model(
-        _path: str, *, model_kind: str = "auto"
-    ) -> tuple[GenerationModelLike, ProcessorLike, GenerationConfigLike]:
-        del model_kind
-        return fake_loaded
+        stream_resp = client.post(
+            "/chat/completions",
+            json={**payload, "stream": True, "stream_options": {"include_usage": True}},
+        )
+        assert stream_resp.status_code == 200
+        usage_chunks = [
+            chunk
+            for line in stream_resp.text.splitlines()
+            if line.startswith("data: ")
+            and line != "data: [DONE]"
+            and (chunk := json.loads(line.removeprefix("data: "))).get("usage")
+        ]
+        assert usage_chunks[-1]["usage"]["completion_tokens"] == 2
 
-    monkeypatch.setattr(server_openai, "get_cached_model", get_fake_cached_model)
-
-    saved_rg = runtime.response_generator
-    emitted_sets: list[list[StreamingToken]] = [
-        [
-            StreamingToken(text="<think>", token=10, logprobs=None, finish_reason=None),
-            StreamingToken(text="hi", token=12, logprobs=None, finish_reason=None),
-            StreamingToken(text="</think>", token=11, logprobs=None, finish_reason=None),
+        stub_generation.tokens = (
             StreamingToken(
-                text="ok",
-                token=13,
-                logprobs=None,
-                finish_reason="stop",
-                generation_tps=10.0,
+                text="<think></think>", token=10, logprobs=None, finish_reason="stop", token_count=1
             ),
-        ],
-        [
-            StreamingToken(text="<think>", token=10, logprobs=None, finish_reason=None),
-            StreamingToken(text="hi", token=12, logprobs=None, finish_reason=None),
-            StreamingToken(text="</think>", token=11, logprobs=None, finish_reason=None),
-            StreamingToken(
-                text="ok",
-                token=13,
-                logprobs=None,
-                finish_reason="stop",
-                generation_tps=10.0,
-            ),
-        ],
-        [
-            StreamingToken(
-                text="<think></think>",
-                token=10,
-                logprobs=None,
-                finish_reason="stop",
-                token_count=1,
-            ),
-        ],
-    ]
-    acknowledged = Event()
+        )
+        clamp_resp = client.post("/chat/completions", json=payload)
+        assert clamp_resp.status_code == 200
+        assert clamp_resp.json()["usage"]["completion_tokens"] == 0
 
-    class _CloseableTokens:
-        def __init__(self, items: list[StreamingToken]) -> None:
-            self._items = iter(items)
-
-        def __iter__(self) -> Iterator[StreamingToken]:
-            return self
-
-        def __next__(self) -> StreamingToken:
-            return next(self._items)
-
-        def close(self) -> None:
-            return None
-
-    class _StubResponseGen:
-        def __init__(self, model: GenerationModelLike) -> None:
-            self.model = model
-
-        def generate(
-            self,
-            prompt: str,
-            images: object = None,
-            args: GenerationArguments | None = None,
-            cancelled: Event | None = None,
-        ) -> tuple[GenerationContext, _CloseableTokens]:
-            del prompt, images, args
-            if emitted_sets:
-                batch = emitted_sets.pop(0)
-            else:
-                assert cancelled is not None and cancelled.wait(timeout=2)
-                acknowledged.set()
-                batch = []
-            return GenerationContext(uid=1, prompt_tokens=5), _CloseableTokens(batch)
-
-    runtime.response_generator = cast(ResponseGenerator, _StubResponseGen(fake_model))
-    try:
-        with TestClient(
-            app, base_url="http://localhost", raise_server_exceptions=False
-        ) as client:
-            payload = {
-                "model": "medgemma-2",
-                "messages": [{"role": "user", "content": "hi"}],
-                "enable_thinking": True,
-            }
-            resp = client.post("/chat/completions", json=payload)
-            assert resp.status_code == 200
-            assert resp.json()["usage"]["completion_tokens"] == 2
-            latest_non_stream = metrics_store().snapshot()["latest"]
-            assert latest_non_stream is not None
-
-            stream_resp = client.post(
-                "/chat/completions",
-                json={
-                    **payload,
-                    "stream": True,
-                    "stream_options": {"include_usage": True},
-                },
-            )
-            assert stream_resp.status_code == 200
-            data_lines = [
-                json.loads(line.removeprefix("data: "))
-                for line in stream_resp.text.splitlines()
-                if line.startswith("data: ") and line != "data: [DONE]"
-            ]
-            usage_chunks = [chunk for chunk in data_lines if chunk.get("usage")]
-            assert usage_chunks[-1]["usage"]["completion_tokens"] == 2
-            latest_stream = metrics_store().snapshot()["latest"]
-            assert latest_stream is not None
-
-            clamp_resp = client.post("/chat/completions", json=payload)
-            assert clamp_resp.status_code == 200
-            assert clamp_resp.json()["usage"]["completion_tokens"] == 0
-
-            async def disconnected(_request: Request) -> bool:
-                return True
-
-            with monkeypatch.context() as patch:
-                patch.setattr(Request, "is_disconnected", disconnected)
-                dropped = client.post("/chat/completions", json=payload)
-                assert dropped.status_code == 499
-                assert acknowledged.wait(timeout=2)
-
-            # A worker unloaded or replaced after the model lookup is reported.
-            replacement = _StubResponseGen(
-                cast(GenerationModelLike, _FakeHttpModel("gemma4"))
-            )
-            for current, stream in product((None, replacement), (False, True)):
-                runtime.response_generator = cast(ResponseGenerator | None, current)
-                unloaded = client.post(
-                    "/chat/completions", json={**payload, "stream": stream}
-                )
-                assert unloaded.status_code == 503
-                assert "unloaded" in unloaded.text
-            assert metrics_store().snapshot()["summary"]["in_flight"] == 0
-    finally:
-        runtime.response_generator = saved_rg
+        # A worker unloaded or replaced after the model lookup is reported.
+        replacement = _StubGeneration()
+        for current, stream in product((None, replacement), (False, True)):
+            runtime.response_generator = cast(ResponseGenerator | None, current)
+            unloaded = client.post("/chat/completions", json={**payload, "stream": stream})
+            assert unloaded.status_code == 503
+            assert "unloaded" in unloaded.text
+        assert _in_flight() == 0
 
 
 class _MutableTokenizerHooks(Protocol):

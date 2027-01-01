@@ -144,12 +144,6 @@ class BaseCache:
         """
         return 0
 
-    def empty(self) -> bool:
-        """
-        Return if the cache is empty or not.
-        """
-        raise NotImplementedError("Cache sub-class must implement this.")
-
 
 class KVCache(BaseCache):
     """Append attention keys and values in 256-token allocation increments.
@@ -241,10 +235,6 @@ class KVCache(BaseCache):
         return create_attention_mask(
             N, offset=self.offset, return_array=return_array, window_size=window_size
         )
-
-    def empty(self) -> bool:
-        """Report whether no keys have been stored."""
-        return self.keys is None
 
 
 class RotatingKVCache(BaseCache):
@@ -433,7 +423,3 @@ class RotatingKVCache(BaseCache):
                 mask = mx.arange(mask_size) >= (mask_size - window_size)
                 mask = mx.roll(mask, idx + 1)
                 return mask
-
-    def empty(self) -> bool:
-        """Report whether no keys have been stored."""
-        return self.keys is None

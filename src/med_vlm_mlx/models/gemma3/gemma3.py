@@ -1,6 +1,6 @@
 """Gemma3 multimodal model (MedGemma): SigLIP tower, projector and decoder."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import Self, TypedDict, Unpack
 
 import mlx.core as mx
@@ -14,10 +14,7 @@ from med_vlm_mlx.contracts import (
     evaluate,
 )
 from med_vlm_mlx.models.base import InputEmbeddingsFeatures
-from med_vlm_mlx.models.gemma3.attention import (
-    image_attention_mask,
-    image_attention_metadata,
-)
+from med_vlm_mlx.models.gemma3.attention import image_attention_metadata
 from med_vlm_mlx.models.gemma3.config import ModelConfig
 from med_vlm_mlx.models.gemma3.language import LanguageModel, RMSNorm
 from med_vlm_mlx.models.gemma3.vision import VisionModel
@@ -84,7 +81,7 @@ class Gemma3MultiModalProjector(nn.Module):
         Returns:
             Array of shape ``(batch, mm_tokens_per_image, text_hidden)`` in the
             dtype of ``x``. Features are not yet divided by the embedding
-            scaler; see :meth:`Model.prepare_inputs_for_multimodal`.
+            scaler; see :meth:`Model._merge_multimodal_embeddings`.
         """
         b, _, hidden_dim = x.shape
 
@@ -282,42 +279,6 @@ class Model(nn.Module):
         )
 
     @staticmethod
-    def prepare_inputs_for_multimodal(
-        image_token_index: int,
-        image_features: mx.array,
-        inputs_embeds: mx.array,
-        input_ids: mx.array,
-        attention_mask: mx.array | None,
-    ) -> tuple[mx.array, mx.array]:
-        """Place image features at their placeholders and build the prompt mask.
-
-        Args:
-            image_token_index: Placeholder token ID.
-            image_features: Projected features, ``(images, tokens, hidden)`` or
-                ``(images * tokens, hidden)``, in image order.
-            inputs_embeds: Unscaled token embeddings, ``(batch, sequence, hidden)``.
-            input_ids: Token IDs, ``(batch, sequence)``.
-            attention_mask: Optional ``(batch, sequence)`` padding mask.
-
-        Returns:
-            The merged embeddings and the ``(batch, 1, sequence, sequence)``
-            boolean prompt mask.
-
-        Raises:
-            ValueError: If the placeholder count differs from the number of
-                feature rows, or features are not finite.
-        """
-        embeddings = Model._merge_multimodal_embeddings(
-            image_token_index,
-            image_features,
-            inputs_embeds,
-            input_ids,
-        )
-        return embeddings, image_attention_mask(
-            input_ids, attention_mask, image_token_index
-        )
-
-    @staticmethod
     def _merge_multimodal_embeddings(
         image_token_index: int,
         image_features: mx.array,
@@ -337,16 +298,6 @@ class Model(nn.Module):
             image_token_index, image_features / scaler, inputs_embeds, input_ids
         )
         return embeddings
-
-    def chunked_prefill_policy(
-        self,
-        *,
-        input_ids: mx.array | None = None,
-        prefill_kwargs: Mapping[str, ModelArgument] | None = None,
-        **kwargs: object,
-    ) -> bool:
-        """Enable planned image-aligned chunks while honoring explicit dense masks."""
-        return self.language_model.chunked_prefill_policy(prefill_kwargs=prefill_kwargs)
 
     @property
     def layers(self):

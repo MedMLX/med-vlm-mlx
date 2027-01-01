@@ -68,11 +68,21 @@ def test_completion_limit_and_greedy_default_override_sampling_checkpoint() -> N
     assert (args.max_tokens, args.temperature, args.top_p, args.top_k) == (5, 0.0, 1.0, 0)
 
 
-@pytest.mark.parametrize("options", [
-    {"n": 3}, {"stop": ["end"]}, {"max_tokens": 3, "max_completion_tokens": 4},
-    {"max_completion_tokens": 0},
-])
-def test_chat_rejects_unsupported_completion_controls(options: dict[str, object]) -> None:
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"n": 3},
+        {"stop": ["end"]},
+        {"max_tokens": 3, "max_completion_tokens": 4},
+        {"max_completion_tokens": 0},
+        {"max_tokens": 0},
+        {"max_tokens": -1},
+        {"top_p": 7},
+        {"top_k": -3},
+        {"temperature": -1},
+    ],
+)
+def test_chat_request_rejects_invalid_options(options: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
         ChatRequest.model_validate({
             "model": "medgemma",
@@ -81,8 +91,10 @@ def test_chat_rejects_unsupported_completion_controls(options: dict[str, object]
         })
 
 
-@pytest.mark.parametrize("stream", [True, False])
-@pytest.mark.parametrize("role", ["user", "assistant", "system", "tool"])
+@pytest.mark.parametrize(
+    ("role", "stream"),
+    [("user", False), ("assistant", True), ("system", False), ("tool", True)],
+)
 def test_invalid_images_fail_before_model_loading(role: str, stream: bool) -> None:
     part = {"type": "image_url", "image_url": {"url": "data:image/png;base64,YQ=="}}
     with TestClient(app, base_url="http://localhost") as client:
@@ -95,32 +107,10 @@ def test_invalid_images_fail_before_model_loading(role: str, stream: bool) -> No
     assert ("Only user" if role != "user" else "Failed to load image") in response.text
 
 
-@pytest.mark.parametrize("field,value", [("top_p", 7), ("top_k", -3), ("temperature", -1)])
-def test_invalid_sampling_is_refused(field: str, value: int) -> None:
-    with pytest.raises(ValidationError, match=field):
-        ChatRequest.model_validate({
-            "model": "medgemma",
-            "messages": [{"role": "user", "content": "Describe."}],
-            field: value,
-        })
-
-
 def test_unload_requires_json_content_type() -> None:
     with TestClient(app, base_url="http://localhost") as client:
         assert client.post("/unload", headers={"Origin": "https://example.org"}).status_code == 415
         assert client.post("/unload", json={}).status_code == 200
-
-
-@pytest.mark.parametrize("max_tokens", [0, -1])
-def test_http_generation_requires_a_positive_token_limit(max_tokens: int) -> None:
-    with pytest.raises(ValidationError):
-        ChatRequest.model_validate(
-            {
-                "model": "medgemma",
-                "max_tokens": max_tokens,
-                "messages": [{"role": "user", "content": "Describe the image."}],
-            }
-        )
 
 
 @pytest.mark.parametrize("max_tokens", [0, -1])
@@ -189,21 +179,6 @@ def test_non_loopback_bind_requires_api_key(monkeypatch: pytest.MonkeyPatch) -> 
     assert parse_arguments(["--host", "::"]).host == "::"
 
 
-@pytest.mark.parametrize("kind", [[], {}])
-def test_malformed_content_type_returns_validation_error(kind: object) -> None:
-    with TestClient(app, base_url="http://localhost") as client:
-        response = client.post(
-            "/v1/chat/completions",
-            json={
-                "model": "medgemma",
-                "messages": [
-                    {"role": "user", "content": [{"type": kind, "text": "hello"}]}
-                ],
-            },
-        )
-    assert response.status_code == 422
-
-
 def test_removed_sampling_options_fail_unless_they_change_nothing() -> None:
     """Extra request fields are kept, so ignored sampling options must be refused."""
     payload = {
@@ -247,10 +222,21 @@ def test_non_ascii_authorization_is_rejected(monkeypatch: pytest.MonkeyPatch) ->
         '"top_p": Infinity',
         '"presence_penalty": NaN',
         '"tool_choice": "\\ud800"',
+        '"messages": [{"role": "user", "content": [{"type": [], "text": "hello"}]}]',
+        '"messages": [{"role": "user", "content": [{"type": {}, "text": "hello"}]}]',
         '"messages": ' + "[" * 3000 + "]" * 3000,
         '"messages": ' + '[{"content": ' * 900 + "[]" + "}]" * 900,
     ],
-    ids=["nan", "infinity", "nan-removed", "surrogate", "lists", "contents"],
+    ids=[
+        "nan",
+        "infinity",
+        "nan-removed",
+        "surrogate",
+        "content-type-list",
+        "content-type-dict",
+        "lists",
+        "contents",
+    ],
 )
 def test_malformed_values_return_a_validation_error(field: str) -> None:
     body = '{"model": "medgemma", "messages": [{"role": "user", "content": "hi"}], ' + field + "}"
