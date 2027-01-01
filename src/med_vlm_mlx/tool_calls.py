@@ -225,6 +225,13 @@ class ToolTurn:
             ]
         return message
 
+    def truncated(self, output: str) -> JSONObject:
+        """Return the text before a function call that the token limit cut short."""
+        text = ""
+        if self.schema is None:
+            text = _THOUGHT.sub("", output).partition("<|tool_call>")[0].strip()
+        return {"role": "assistant", "content": text or None}
+
 
 def required_processor(
     tokenizer: object, schema: JSONObject

@@ -7,7 +7,6 @@ import logging
 import os
 import secrets
 import time
-from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import RLock
@@ -15,13 +14,15 @@ from typing import Annotated, TypedDict
 
 import mlx.core as mx
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from huggingface_hub import scan_cache_dir
 from huggingface_hub.errors import CacheNotFound
 from pydantic import TypeAdapter
+from starlette.datastructures import MutableHeaders
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import HTTPConnection
 from starlette.responses import Response
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from med_vlm_mlx.contracts import (
     JSONObject,
@@ -88,6 +89,25 @@ class _TrustedHostPolicy:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         target = self.app if _server_api_key() else self.loopback
         await target(scope, receive, send)
+
+
+class _ServerHeader:
+    """Add the server name and version header to every response.
+
+    Starlette's ``BaseHTTPMiddleware`` hides client disconnects from the endpoint,
+    so an abandoned generation would run to its end. This wrapper does not.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def send_with_header(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message)["Server"] = f"med_vlm_mlx/{__version__}"
+            await send(message)
+
+        await self.app(scope, receive, send_with_header)
 
 
 class ServedModel(TypedDict):
@@ -222,6 +242,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.add_middleware(_TrustedHostPolicy)
+app.add_middleware(_ServerHeader)
 inference_router = APIRouter(
     dependencies=[Depends(_require_management_api_key)],
 )
@@ -369,14 +390,22 @@ app.include_router(inference_router)
 # MLX_VLM API endpoints
 
 
-@app.middleware("http")
-async def add_server_header(
-    request: Request, call_next: Callable[[Request], Awaitable[Response]]
+@app.exception_handler(RequestValidationError)
+async def reject_invalid_request(
+    request: Request, error: RequestValidationError
 ) -> Response:
-    """Add the server name and version header to every response."""
-    response = await call_next(request)
-    response.headers["Server"] = f"med_vlm_mlx/{__version__}"
-    return response
+    """Describe each invalid field without repeating its value.
+
+    A rejected value can be a whole image, or a NaN or lone surrogate that the
+    JSON response cannot carry.
+    """
+    detail = [
+        {"type": item["type"], "loc": item["loc"], "msg": item["msg"]}
+        for item in error.errors()
+    ]
+    return Response(
+        json.dumps({"detail": detail}), status_code=422, media_type="application/json"
+    )
 
 
 @app.get("/health")

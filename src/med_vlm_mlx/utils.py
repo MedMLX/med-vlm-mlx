@@ -551,7 +551,13 @@ class _ReadSafetensors(Protocol):
 
 
 def _load_safetensors(path: str) -> dict[str, mx.array]:
-    return cast(_ReadSafetensors, mx).load(path, format="safetensors")
+    """Read one shard, reporting a damaged file as ValueError rather than RuntimeError."""
+    try:
+        return cast(_ReadSafetensors, mx).load(path, format="safetensors")
+    except RuntimeError as error:
+        raise ValueError(
+            f"{path} is not a complete safetensors file; download it again: {error}"
+        ) from error
 
 
 def load(
@@ -585,8 +591,8 @@ def load(
 
     Raises:
         FileNotFoundError: If config file or safetensors are not found.
-        ValueError: If the architecture is unsupported, the
-            checkpoint requests Python code (``model_file`` or
+        ValueError: If the architecture is unsupported, a weight file is
+            damaged, the checkpoint requests Python code (``model_file`` or
             ``trust_remote_code``), or an option is malformed.
     """
     options = _native_checkpoint_options(kwargs)

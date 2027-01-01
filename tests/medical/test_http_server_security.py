@@ -238,3 +238,54 @@ def test_non_ascii_authorization_is_rejected(monkeypatch: pytest.MonkeyPatch) ->
     with TestClient(app, base_url="http://localhost") as client:
         response = client.get("/v1/models", headers={b"Authorization": b"Bearer \xff"})
     assert response.status_code == 401
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        '"temperature": NaN',
+        '"top_p": Infinity',
+        '"presence_penalty": NaN',
+        '"tool_choice": "\\ud800"',
+        '"messages": ' + "[" * 3000 + "]" * 3000,
+        '"messages": ' + '[{"content": ' * 900 + "[]" + "}]" * 900,
+    ],
+    ids=["nan", "infinity", "nan-removed", "surrogate", "lists", "contents"],
+)
+def test_malformed_values_return_a_validation_error(field: str) -> None:
+    body = '{"model": "medgemma", "messages": [{"role": "user", "content": "hi"}], ' + field + "}"
+    with TestClient(app, base_url="http://localhost") as client:
+        response = client.post(
+            "/v1/chat/completions",
+            content=body,
+            headers={"content-type": "application/json"},
+        )
+    assert response.status_code == 422
+    assert response.json()["detail"]
+
+
+def test_validation_errors_do_not_repeat_the_image() -> None:
+    image = "data:image/png;base64,cHJpdmF0ZS1pbWFnZS1ieXRlcw=="
+    with TestClient(app, base_url="http://localhost") as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={
+                "messages": [
+                    {"role": "user", "content": [{"type": "input_image", "image_url": image}]}
+                ]
+            },
+        )
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", "model"]
+    assert image not in response.text
+
+
+def test_null_options_mean_omitted() -> None:
+    names = ("stream", "temperature", "top_p", "top_k", "seed", "max_tokens", "stop")
+    payload = {
+        "model": "medgemma",
+        "messages": [{"role": "user", "content": "Describe the image."}],
+    }
+    assert ChatRequest.model_validate(
+        {**payload, **dict.fromkeys(names)}
+    ) == ChatRequest.model_validate(payload)

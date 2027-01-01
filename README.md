@@ -93,7 +93,7 @@ These image-text checkpoints are subject to the
 | `--model` | `mlx-community/medgemma-1.5-4b-it-4bit` | Model folder or Hub ID; `--revision` pins a commit |
 | `--image` | | Image paths or URLs; prompts without images also work |
 | `--prompt` | | User prompt for one generation |
-| `--chat-jsonl` | Off | Read one request per line and write one assistant message or error per line, reusing weights and caches until EOF |
+| `--chat-jsonl` | Off | Read one JSON request per line and write one assistant message per line, reusing weights and caches until EOF |
 | `--system` | | System prompt |
 | `--max-tokens` | 2048 | Generation limit |
 | `--temperature` | 0 (greedy) | Sampling temperature |
@@ -170,16 +170,17 @@ constrains generation to one declared call, and `"none"` answers directly withou
 calling tools. Tool parameters use inline JSON schemas. Each call must receive a
 result before the conversation continues.
 
-Images passed through `image=` appear before the first user prompt. To place an
+Images passed through `image=` appear before the first user prompt in the unreleased
+development version; 0.6.2 attaches them to the last one. To place an
 image on a later turn or after text, include a `{"type": "image"}` part for each
 image in the message content and supply the images in that order.
 
 For a resident CLI session, run
 `med-vlm-mlx generate --model medgemma2 --image image.png --chat-jsonl`.
 Send a JSON object containing `messages` (and optional `tools`, `tool_choice`,
-`image`, and `max_tokens`) on each line. Invalid requests and truncated answers
-produce a JSON object with an `error` field. The session continues on the next
-line. The HTTP endpoint accepts the same fields
+`image`, and `max_tokens`) on each line. In the unreleased development version, an
+invalid request or truncated answer produces a JSON object with an `error` field and
+the session continues; in 0.6.2 an invalid request ends the session. The HTTP endpoint accepts the same fields
 plus `model`. Use the same model ID on both requests and include the image as a
 base64 content part on its original user turn. Tool requests use non-streaming
 chat completions.
@@ -202,9 +203,10 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 The server binds 127.0.0.1:8080 by default; schemas are at `/docs` while it runs.
-Chat uses greedy decoding by default. Set either `max_tokens` or
-`max_completion_tokens` to limit the answer. Only one choice is supported.
-Custom stop sequences are unavailable. Send images only in user messages.
+Chat uses greedy decoding by default. Limit the answer with `max_tokens`, and send
+images only in user messages. The unreleased development version also accepts
+`max_completion_tokens` in its place and rejects `n` above 1 and custom `stop`
+sequences; 0.6.2 ignores all three fields.
 To unload a model, send `POST /unload` with `Content-Type: application/json`.
 
 | Endpoint | Purpose |
@@ -218,10 +220,12 @@ To unload a model, send `POST /unload` with `Content-Type: application/json`.
 - `--api-key` requires a bearer token for inference and management requests, and is
   required when binding outside loopback.
 - `--model-dir` adds folders to search for models.
+- A request's `model` field names any local folder or Hub ID for the server to load,
+  so share the key only with trusted clients.
 - Images use a base64 `data:image/...` URI in an `image_url` content part next to the
   text.
-- A resident Metal worker serves requests one at a time; concurrent requests wait in a
-  queue.
+- A resident Metal worker takes requests from a queue. The unreleased development
+  version serves them one at a time; 0.6.2 batches Gemma 3 requests whose settings match.
 
 ### Inputs and limitations
 
@@ -229,8 +233,8 @@ To unload a model, send `POST /unload` with `Content-Type: application/json`.
 - The loader supports Gemma 3 and Gemma 4 checkpoints. Checkpoint Python code (`model_file`)
   and external speculative drafters are refused.
 - Inference only, on Metal: no training or adapters.
-- A prefill chunk that would end inside an image extends to the end of that
-  image, because an image's tokens attend to each other in both directions, so
+- In the unreleased development version, a prefill chunk that would end inside an
+  image extends to the end of that image, because an image's tokens attend to each other in both directions, so
   chunks with images can exceed `--prefill-step-size`.
 - Clinical accuracy has not been evaluated.
 

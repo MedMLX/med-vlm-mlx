@@ -257,8 +257,14 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
 
         tool_turn = None
         template_options = gen_args.to_template_kwargs()
-        if (request.tools is not None or request.tool_choice is not None or
-                any(m.get("role") == "tool" or "tool_calls" in m for m in processed_messages)):
+        has_tool_history = any(
+            m.get("role") == "tool" or "tool_calls" in m for m in processed_messages
+        )
+        # "none" without earlier calls is ordinary chat, which every model can also stream.
+        offers_tools = request.tool_choice != "none" and (
+            request.tools is not None or request.tool_choice is not None
+        )
+        if offers_tools or has_tool_history:
             if model.config.model_type != "gemma4" or request.stream:
                 raise HTTPException(400, "Tool calls require non-streaming MedGemma 2 chat")
             try:
@@ -279,6 +285,11 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
 
         if not isinstance(formatted_prompt, str):
             raise TypeError("Chat template must return text")
+        try:
+            formatted_prompt.encode("utf-8")
+        except UnicodeEncodeError as error:
+            # JSON can escape half of a surrogate pair, which no tokenizer accepts.
+            raise HTTPException(400, "Messages must be valid Unicode text") from error
 
         logger.debug(
             "chat/completions request: model=%s images=%d "
@@ -291,12 +302,13 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
         )
 
         if request.stream:
-            metrics_store().begin_request(
-                endpoint="/chat/completions",
-                model=request.model,
-                stream=True,
-            )
             async def stream_generator():
+                # Counted here because a client can leave before the stream starts.
+                metrics_store().begin_request(
+                    endpoint="/chat/completions",
+                    model=request.model,
+                    stream=True,
+                )
                 cancelled = Event()
                 token_iter = None
                 metrics_finalized = False
@@ -642,7 +654,12 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                     role="assistant", content=content or None, reasoning=reasoning
                 )
                 if tool_turn is not None:
-                    message = tool_turn.assistant(full_text)
+                    try:
+                        message = tool_turn.assistant(full_text)
+                    except ValueError:
+                        if finish_reason != "length":
+                            raise
+                        message = tool_turn.truncated(full_text)
                     assistant = ChatMessage.model_validate(message)
                     if message.get("tool_calls"):
                         finish_reason = "tool_calls"

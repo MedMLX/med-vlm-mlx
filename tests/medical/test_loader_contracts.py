@@ -138,6 +138,18 @@ def test_strict_load_rejects_missing_medical_weights(tmp_path: Path) -> None:
         load_model(tmp_path)
 
 
+@pytest.mark.parametrize("kept", [0, 4, 100, -1])
+def test_damaged_weight_file_is_named_as_such(tmp_path: Path, kept: int) -> None:
+    """The runtime asks for a new download on ValueError but not on RuntimeError."""
+    config = _checkpoint_config()
+    save_weights(tmp_path, GemmaModel(GemmaConfig.from_dict(config)))
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    weights = tmp_path / "model.safetensors"
+    weights.write_bytes(weights.read_bytes()[:kept])
+    with pytest.raises(ValueError, match=r"model\.safetensors is not a complete"):
+        load_model(tmp_path)
+
+
 def test_stale_shard_index_loads_present_weights(tmp_path: Path) -> None:
     """Published MedGemma folders keep a source index that names absent shards."""
     config = _checkpoint_config()

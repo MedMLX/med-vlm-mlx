@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import threading
@@ -21,6 +22,7 @@ from _medgemma_gemma4.structured import build_json_schema_logits_processor
 from _medgemma_gemma4.tool_parser import parse_tool_call
 from fastapi import Request
 from fastapi.testclient import TestClient
+from starlette.types import Message
 from transformers import PreTrainedTokenizerFast
 
 import med_vlm_mlx.server.generation as server_generation
@@ -813,3 +815,255 @@ def test_response_generator_gemma4_cancellation_stop_and_none_token(
     finally:
         release_third.set()
         worker.stop_and_join(timeout=2.0)
+
+
+class _StubGeneration:
+    """Serve scripted tokens, or wait for cancellation when none are scripted."""
+
+    def __init__(self, tokens: Sequence[StreamingToken] = ()) -> None:
+        self.model = cast(GenerationModelLike, _FakeHttpModel("gemma4"))
+        self.processor = _FakeHttpProcessor()
+        self.tokens = tokens
+        self.was_cancelled: bool | None = None
+        self.tools: object = None
+
+    def load(
+        self, _path: str
+    ) -> tuple[GenerationModelLike, ProcessorLike, GenerationConfigLike]:
+        return self.model, cast(ProcessorLike, self.processor), self.model.config
+
+    def render(self, messages: Sequence[JSONObject], **options: object) -> str:
+        self.tools = options.get("tools")
+        return str(messages[-1]["content"])
+
+    def generate(
+        self, prompt: str, images: object = None, *, args: object, cancelled: Event
+    ) -> tuple[GenerationContext, Generator[StreamingToken]]:
+        def stream() -> Generator[StreamingToken]:
+            if not self.tokens:
+                self.was_cancelled = cancelled.wait(timeout=2)
+            yield from self.tokens
+
+        return GenerationContext(uid=1, prompt_tokens=5), stream()
+
+
+@pytest.fixture
+def stub_generation(monkeypatch: pytest.MonkeyPatch) -> _StubGeneration:
+    stub = _StubGeneration()
+    monkeypatch.setattr(stub.processor.tokenizer, "apply_chat_template", stub.render)
+    monkeypatch.setattr(server_openai, "get_cached_model", stub.load)
+    monkeypatch.setattr(runtime, "response_generator", stub)
+    return stub
+
+
+def _in_flight() -> int:
+    return metrics_store().snapshot()["summary"]["in_flight"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_client_that_leaves_ends_its_request(
+    stub_generation: _StubGeneration, stream: bool
+) -> None:
+    """Drive the whole application, since middleware can hide the disconnect."""
+    body = json.dumps(
+        {
+            "model": "medgemma-2",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": stream,
+        }
+    ).encode()
+    events: list[Message] = [{"type": "http.request", "body": body, "more_body": False}]
+    sent: list[Message] = []
+
+    async def receive() -> Message:
+        return events.pop(0) if events else {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "path": "/v1/chat/completions",
+        "query_string": b"",
+        "headers": [(b"host", b"localhost"), (b"content-type", b"application/json")],
+    }
+    before = _in_flight()
+    asyncio.run(app(scope, receive, send))
+    assert _in_flight() == before
+    if stream:
+        assert stub_generation.was_cancelled is not False
+    else:
+        assert sent[0]["status"] == 499
+        assert stub_generation.was_cancelled is True
+
+
+_LOOKUP: JSONObject = {
+    "type": "function",
+    "function": {
+        "name": "lookup",
+        "parameters": {"type": "object", "properties": {"term": {"type": "string"}}},
+    },
+}
+
+
+@pytest.mark.parametrize(
+    ("choice", "text", "content"),
+    [
+        ("auto", "Checking.<|tool_call>call:lookup{term:<|", "Checking."),
+        ("auto", "<|channel>thought\nThe user asks", None),
+        ("required", '{"name": "lookup", "argum', None),
+    ],
+)
+def test_a_tool_turn_cut_by_the_token_limit_reports_length(
+    stub_generation: _StubGeneration, choice: str, text: str, content: str | None
+) -> None:
+    stub_generation.tokens = [
+        StreamingToken(text=text, token=1, logprobs=None, finish_reason="length")
+    ]
+    with TestClient(app, base_url="http://localhost") as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "medgemma-2",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [_LOOKUP],
+                "tool_choice": choice,
+            },
+        )
+    assert response.status_code == 200
+    answer = response.json()["choices"][0]
+    assert answer["finish_reason"] == "length"
+    assert answer["message"]["content"] == content
+    assert "tool_calls" not in answer["message"]
+
+
+@pytest.mark.parametrize(("choice", "declared"), [("auto", [_LOOKUP]), ("none", None)])
+def test_tool_choice_none_keeps_the_functions_out_of_the_prompt(
+    stub_generation: _StubGeneration, choice: str, declared: object
+) -> None:
+    stub_generation.tokens = [
+        StreamingToken(text="ok", token=13, logprobs=None, finish_reason="stop")
+    ]
+    with TestClient(app, base_url="http://localhost") as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "medgemma-2",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [_LOOKUP],
+                "tool_choice": choice,
+            },
+        )
+    assert response.json()["choices"][0]["message"]["content"] == "ok"
+    assert stub_generation.tools == declared
+
+
+@pytest.mark.parametrize("tools", [None, [_LOOKUP]])
+def test_tool_choice_none_can_stream(
+    stub_generation: _StubGeneration, tools: list[object] | None
+) -> None:
+    stub_generation.tokens = [
+        StreamingToken(text="ok", token=13, logprobs=None, finish_reason="stop")
+    ]
+    request: dict[str, object] = {
+        "model": "medgemma-2",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tool_choice": "none",
+        "stream": True,
+    }
+    if tools is not None:
+        request["tools"] = tools
+    with TestClient(app, base_url="http://localhost") as client:
+        response = client.post("/v1/chat/completions", json=request)
+    assert response.status_code == 200, response.text
+    assert '"content":"ok"' in response.text.replace(" ", "")
+    assert response.text.rstrip().endswith("data: [DONE]")
+    assert stub_generation.tools is None
+
+
+def test_half_a_surrogate_pair_in_a_message_is_a_client_error(
+    stub_generation: _StubGeneration,
+) -> None:
+    with TestClient(app, base_url="http://localhost") as client:
+        response = client.post(
+            "/v1/chat/completions",
+            # json.dumps escapes the surrogate, as a JavaScript client does.
+            content=json.dumps(
+                {
+                    "model": "medgemma-2",
+                    "messages": [{"role": "user", "content": "\ud800 hi"}],
+                }
+            ),
+            headers={"content-type": "application/json"},
+        )
+    assert response.status_code == 400
+    assert "Unicode" in response.json()["detail"]
+    assert stub_generation.was_cancelled is None
+
+
+def test_logprobs_have_one_entry_per_generated_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MedGemma 2 ends with a chunk that repeats the last token, which is not a new one."""
+    model = cast(GenerationModelLike, _FakeHttpModel("gemma4"))
+    processor = _make_fast_tokenizer(tmp_path)
+    hooked = cast(_MutableTokenizerHooks, processor)
+    hooked.detokenizer = NaiveStreamingDetokenizer(processor)
+    hooked.stopping_criteria = StoppingCriteria([2], cast(TokenEncoder, processor))
+    hooked.thinking_budget_criteria = None
+
+    def load(_path: str) -> tuple[object, object, object]:
+        return model, processor, model.config
+
+    def stream(*_args: object, **_kwargs: object) -> Generator[GenerationResult]:
+        scores = mx.array([-3.0, -1.0, -2.0])
+        for text, reason in (("a", None), ("", "length")):
+            yield GenerationResult(
+                text=text,
+                token=1,
+                logprobs=scores,
+                prompt_tokens=2,
+                generation_tokens=1,
+                finish_reason=reason,
+            )
+
+    monkeypatch.setattr(server_generation, "load_model_resources", load)
+    monkeypatch.setattr(server_generation, "stream_generate", stream)
+    worker = ResponseGenerator("dummy")
+    try:
+        worker.wait_until_ready(timeout=2.0)
+        _, tokens = worker.generate(
+            "{", args=GenerationArguments(max_tokens=1, logprobs=True)
+        )
+        assert [token.logprobs for token in tokens] == [-1.0, None]
+    finally:
+        worker.stop_and_join(timeout=2.0)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("token_queue_timeout", "NaN"),
+        ("token_queue_timeout", "Infinity"),
+        ("token_queue_timeout", "1e400"),
+        ("token_queue_timeout", "1e300"),
+        ("token_queue_timeout", "true"),
+        ("vision_cache_size", "-1"),
+        ("vision_cache_size", "2.5"),
+        ("vision_cache_size", "true"),
+    ],
+)
+def test_settings_reject_values_the_server_cannot_use(name: str, value: str) -> None:
+    with TestClient(app, base_url="http://localhost") as client:
+        before = client.get("/v1/settings").json()["current"]
+        response = client.patch(
+            "/v1/settings",
+            content=f'{{"{name}": {value}}}',
+            headers={"content-type": "application/json"},
+        )
+        assert response.status_code == 200
+        assert [entry["name"] for entry in response.json()["rejected"]] == [name]
+        assert client.get("/v1/settings").json()["current"] == before

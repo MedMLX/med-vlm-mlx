@@ -68,13 +68,19 @@ _AUDIO_PART_TYPES = frozenset({"audio", "input_audio"})
 
 
 def _reject_unsupported_items(value: object) -> None:
-    if isinstance(value, list):
-        for item in cast(list[object], value):
-            _reject_unsupported_items(item)
-        return
-    if not isinstance(value, dict):
-        return
-    item = cast(dict[str, object], value)
+    # A stack rather than recursion: request data sets the nesting depth.
+    pending = [value]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, list):
+            pending.extend(cast(list[object], value))
+        elif isinstance(value, dict):
+            item = cast(dict[str, object], value)
+            _reject_unsupported_item(item)
+            pending.append(item.get("content"))
+
+
+def _reject_unsupported_item(item: dict[str, object]) -> None:
     kind = item.get("type")
     if kind is not None and not isinstance(kind, str):
         raise ValueError("Content item type must be a string")
@@ -102,7 +108,6 @@ def _reject_unsupported_items(value: object) -> None:
             # The Python image loader accepts URLs and paths; the HTTP boundary
             # must not let request data read the server's network or filesystem.
             raise ValueError("HTTP images require a base64 data:image URI")
-    _reject_unsupported_items(item.get("content"))
 
 
 def _reject_unsupported_inputs(cls: type[BaseModel], data: object) -> object:
@@ -144,7 +149,8 @@ def _reject_unsupported_inputs(cls: type[BaseModel], data: object) -> object:
         )
     for field in ("messages", "input"):
         _reject_unsupported_items(request.get(field))
-    return request
+    # The OpenAI API reads null as an omitted option, for example "seed": null.
+    return {field: value for field, value in request.items() if value is not None}
 
 
 class FlexibleBaseModel(BaseModel):

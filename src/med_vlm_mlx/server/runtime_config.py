@@ -84,7 +84,7 @@ def _env_token_queue_timeout() -> float | None:
             DEFAULT_TOKEN_QUEUE_TIMEOUT,
         )
         return DEFAULT_TOKEN_QUEUE_TIMEOUT
-    return timeout if timeout > 0 else None
+    return timeout if 0 < timeout <= threading.TIMEOUT_MAX else None
 
 
 @dataclass
@@ -193,9 +193,17 @@ class RuntimeConfig:
 
 
 def _coerce(kind: KnobType, raw: JSONValue) -> SettingValue:
+    if isinstance(raw, bool):
+        raise ValueError("must be a number, not a boolean")
     if kind == "int":
-        return _json_int(raw)
+        count = _json_int(raw)
+        if count < 0 or (isinstance(raw, float) and not raw.is_integer()):
+            raise ValueError("must be a whole number, zero or greater")
+        return count
     if raw is None or raw == "":
         return None
     value = _json_float(raw)
+    # NaN fails this comparison too. A longer wait overflows the queue's timer.
+    if not value <= threading.TIMEOUT_MAX:
+        raise ValueError(f"must be at most {threading.TIMEOUT_MAX:.0f}; null disables it")
     return None if value == 0 else value

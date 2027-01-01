@@ -1112,7 +1112,12 @@ class ResponseGenerator:
                         text = streamer.advance(token, finish_reason)
                     score = None
                     top = None
-                    if args.logprobs and chunk.logprobs is not None:
+                    # The chunk that ends a MedGemma 2 answer repeats the last token.
+                    if (
+                        args.logprobs
+                        and chunk.logprobs is not None
+                        and token_count > 0
+                    ):
                         scores = mx.array(chunk.logprobs).flatten()
                         score = float(scores[token])
                         # Each model keeps its established order for tied alternatives.

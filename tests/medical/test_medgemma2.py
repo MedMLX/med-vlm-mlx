@@ -229,7 +229,7 @@ def test_resident_tool_result(
                         str(image),
                         "--chat-jsonl",
                         "--max-tokens",
-                        "256",
+                        "1024",
                     ],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
@@ -268,7 +268,7 @@ def test_resident_tool_result(
                         "tools": TOOLS,
                         "tool_choice": choice,
                         "temperature": 0,
-                        "max_tokens": 256,
+                        "max_tokens": 1024,
                     },
                 )
                 response.raise_for_status()

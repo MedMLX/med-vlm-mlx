@@ -151,7 +151,7 @@ Load the model and tokenizer from a given path or a huggingface repository.
 **Raises**
 
 - `FileNotFoundError`: If config file or safetensors are not found.
-- `ValueError`: If the architecture is unsupported, the checkpoint requests Python code (`model_file` or `trust_remote_code`), or an option is malformed.
+- `ValueError`: If the architecture is unsupported, a weight file is damaged, the checkpoint requests Python code (`model_file` or `trust_remote_code`), or an option is malformed.
 
 ### `generate`
 
