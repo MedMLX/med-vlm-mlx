@@ -7,7 +7,7 @@ Ask questions about medical images through Python, the command line or HTTP.
 [![PyPI](https://img.shields.io/pypi/v/med-vlm-mlx)](https://pypi.org/project/med-vlm-mlx/)
 [![Python](https://img.shields.io/pypi/pyversions/med-vlm-mlx)](https://pypi.org/project/med-vlm-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/med-vlm-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-MIT-blue)](https://github.com/MedMLX/med-vlm-mlx/blob/v0.6.2/LICENSE)
+[![License](https://img.shields.io/badge/License-MIT-blue)](https://github.com/MedMLX/med-vlm-mlx/blob/v0.7.0/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-MedGemma-yellow)](https://huggingface.co/mlx-community/medgemma-1.5-4b-it-4bit)
 [![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
@@ -42,10 +42,10 @@ create a virtual environment with [uv](https://docs.astral.sh/uv/getting-started
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
-uv pip install "med-vlm-mlx>=0.6.2"
+uv pip install "med-vlm-mlx>=0.7.0"
 ```
 
-Install `"med-vlm-mlx[server]>=0.6.2"` instead to add the HTTP server.
+Install `"med-vlm-mlx[server]>=0.7.0"` instead to add the HTTP server.
 
 The package imports as `med_vlm_mlx` and registers `medgemma` and `medgemma-2`
 directly with MedMLX, so it installs alongside upstream `mlx-vlm` and other
@@ -170,17 +170,16 @@ constrains generation to one declared call, and `"none"` answers directly withou
 calling tools. Tool parameters use inline JSON schemas. Each call must receive a
 result before the conversation continues.
 
-Images passed through `image=` appear before the first user prompt in the unreleased
-development version; 0.6.2 attaches them to the last one. To place an
+Images passed through `image=` appear before the first user prompt. To place an
 image on a later turn or after text, include a `{"type": "image"}` part for each
 image in the message content and supply the images in that order.
 
 For a resident CLI session, run
 `med-vlm-mlx generate --model medgemma2 --image image.png --chat-jsonl`.
 Send a JSON object containing `messages` (and optional `tools`, `tool_choice`,
-`image`, and `max_tokens`) on each line. In the unreleased development version, an
+`image`, and `max_tokens`) on each line. An
 invalid request or truncated answer produces a JSON object with an `error` field and
-the session continues; in 0.6.2 an invalid request ends the session. The HTTP endpoint accepts the same fields
+the session continues. The HTTP endpoint accepts the same fields
 plus `model`. Use the same model ID on both requests and include the image as a
 base64 content part on its original user turn. Tool requests use non-streaming
 chat completions.
@@ -194,7 +193,7 @@ To test all three interfaces, set `MEDGEMMA2_E4B_WEIGHTS` and
 The server needs the `server` extra (FastAPI and Uvicorn).
 
 ```bash
-uv pip install "med-vlm-mlx[server]>=0.6.2"
+uv pip install "med-vlm-mlx[server]>=0.7.0"
 med-vlm-mlx server --host 127.0.0.1 --port 8080 --model medgemma
 
 curl http://127.0.0.1:8080/v1/chat/completions \
@@ -204,9 +203,8 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 The server binds 127.0.0.1:8080 by default; schemas are at `/docs` while it runs.
 Chat uses greedy decoding by default. Limit the answer with `max_tokens`, and send
-images only in user messages. The unreleased development version also accepts
-`max_completion_tokens` in its place and rejects `n` above 1 and custom `stop`
-sequences; 0.6.2 ignores all three fields.
+images only in user messages. The server also accepts `max_completion_tokens` in
+place of `max_tokens`. It rejects `n` above 1 and custom `stop` sequences.
 To unload a model, send `POST /unload` with `Content-Type: application/json`.
 
 | Endpoint | Purpose |
@@ -224,8 +222,8 @@ To unload a model, send `POST /unload` with `Content-Type: application/json`.
   so share the key only with trusted clients.
 - Images use a base64 `data:image/...` URI in an `image_url` content part next to the
   text.
-- A resident Metal worker takes requests from a queue. The unreleased development
-  version serves them one at a time; 0.6.2 batches Gemma 3 requests whose settings match.
+- A resident Metal worker takes requests from a queue and serves them one at a
+  time.
 
 ### Inputs and limitations
 
@@ -233,7 +231,7 @@ To unload a model, send `POST /unload` with `Content-Type: application/json`.
 - The loader supports Gemma 3 and Gemma 4 checkpoints. Checkpoint Python code (`model_file`)
   and external speculative drafters are refused.
 - Inference only, on Metal: no training or adapters.
-- In the unreleased development version, a prefill chunk that would end inside an
+- A prefill chunk that would end inside an
   image extends to the end of that image, because an image's tokens attend to each other in both directions, so
   chunks with images can exceed `--prefill-step-size`.
 - Clinical accuracy has not been evaluated.
@@ -251,7 +249,7 @@ For the CLI and MCP server, install the `vlm` group in an isolated tool
 environment. Skip the install if you already have `medmlx[all,mcp]`.
 
 ```sh
-uv tool install --python 3.13 "medmlx[vlm,mcp]>=0.17.0"
+uv tool install --python 3.13 "medmlx[vlm,mcp]>=0.18.0"
 medmlx doctor medgemma-2
 medmlx describe medgemma-2
 ```
@@ -265,4 +263,4 @@ medmlx run medgemma-2 image_path=image.png weights_path=medgemma2 \
 
 ## License
 
-MIT, with Apache-2.0 adaptations. See [LICENSE](https://github.com/MedMLX/med-vlm-mlx/blob/v0.6.2/LICENSE) and [third-party notices](https://github.com/MedMLX/med-vlm-mlx/blob/v0.6.2/THIRD_PARTY_NOTICES.md). MedGemma weights are subject to the [Health AI Developer Foundations terms](https://developers.google.com/health-ai-developer-foundations/terms).
+MIT, with Apache-2.0 adaptations. See [LICENSE](https://github.com/MedMLX/med-vlm-mlx/blob/v0.7.0/LICENSE) and [third-party notices](https://github.com/MedMLX/med-vlm-mlx/blob/v0.7.0/THIRD_PARTY_NOTICES.md). MedGemma weights are subject to the [Health AI Developer Foundations terms](https://developers.google.com/health-ai-developer-foundations/terms).
